@@ -454,12 +454,13 @@ export async function createRemoteServer(
       | undefined;
     try {
       signal?.throwIfAborted();
+      const requestedUrl = payload.browserConfig?.chatgptUrl ?? payload.browserConfig?.url;
       if (
         !payload.browserConfig?.resumeConversationUrl &&
-        payload.browserConfig?.url &&
-        extractStableConversationIdFromUrl(payload.browserConfig.url)
+        requestedUrl &&
+        extractStableConversationIdFromUrl(requestedUrl)
       ) {
-        payload.browserConfig.resumeConversationUrl = payload.browserConfig.url;
+        payload.browserConfig!.resumeConversationUrl = requestedUrl;
       }
       const retainConversation = resolveBrowserProvider(model) !== "gemini";
       const clientRequestedKeepBrowser = payload.browserConfig?.keepBrowser === true;

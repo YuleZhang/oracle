@@ -217,45 +217,48 @@ test("bridge blocks another prompt after an ambiguous send without opening anoth
   }
 });
 
-test("concurrent admission still refuses two runs on the same retained conversation", async () => {
-  let finish: (() => void) | undefined;
-  const runBrowser = vi.fn(async (options: BrowserRunOptions) => {
-    await options.runtimeHintCb?.(result);
-    if (options.prompt === "follow-up")
-      await new Promise<void>((resolve) => {
-        finish = resolve;
-      });
-    return result;
-  });
-  const server = await createRemoteServer(
-    {
-      host: "127.0.0.1",
-      port: 0,
+test.each(["resumeConversationUrl", "url", "chatgptUrl"] as const)(
+  "concurrent admission locks the %s conversation before browser execution",
+  async (urlField) => {
+    let finish: (() => void) | undefined;
+    const runBrowser = vi.fn(async (options: BrowserRunOptions) => {
+      await options.runtimeHintCb?.(result);
+      if (options.prompt === "follow-up")
+        await new Promise<void>((resolve) => {
+          finish = resolve;
+        });
+      return result;
+    });
+    const server = await createRemoteServer(
+      {
+        host: "127.0.0.1",
+        port: 0,
+        token: "concurrent-test",
+        logger: () => {},
+        maxConcurrentRuns: 2,
+      },
+      { runBrowser, readConversation: async () => snapshot },
+    );
+    const execute = createRemoteBrowserExecutor({
+      host: `127.0.0.1:${server.port}`,
       token: "concurrent-test",
-      logger: () => {},
-      maxConcurrentRuns: 2,
-    },
-    { runBrowser, readConversation: async () => snapshot },
-  );
-  const execute = createRemoteBrowserExecutor({
-    host: `127.0.0.1:${server.port}`,
-    token: "concurrent-test",
-  });
-  let pending: Promise<unknown> | undefined;
-  try {
-    await execute({ prompt: "first" });
-    pending = execute({ prompt: "follow-up", config: { resumeConversationUrl: url } });
-    await vi.waitFor(() => expect(finish).toBeDefined());
-    await expect(
-      execute({ prompt: "conflicting follow-up", config: { resumeConversationUrl: url } }),
-    ).rejects.toThrow("active run");
-    expect(runBrowser).toHaveBeenCalledTimes(2);
-  } finally {
-    finish?.();
-    await pending;
-    await server.close();
-  }
-});
+    });
+    let pending: Promise<unknown> | undefined;
+    try {
+      await execute({ prompt: "first" });
+      pending = execute({ prompt: "follow-up", config: { resumeConversationUrl: url } });
+      await vi.waitFor(() => expect(finish).toBeDefined());
+      await expect(
+        execute({ prompt: "conflicting follow-up", config: { [urlField]: url } }),
+      ).rejects.toThrow("active run");
+      expect(runBrowser).toHaveBeenCalledTimes(2);
+    } finally {
+      finish?.();
+      await pending;
+      await server.close();
+    }
+  },
+);
 
 test("read and reply use the same URL after a service restart without a retained entry", async () => {
   const runBrowser = vi.fn(async (_options: BrowserRunOptions) => result);

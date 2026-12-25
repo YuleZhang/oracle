@@ -358,24 +358,31 @@ export async function harvestSessionBrowserOutput(
     const observed = result.conversation!;
     // An ambiguous send may not belong to the latest webpage turn. Return the read,
     // but do not mark the session successful or retire its tab on that evidence.
-    if (
+    const sessionAnswerVerified =
       observed.completionVerified &&
       harvestMatchesSessionPrompt(
         observed,
         meta.browser?.runtime?.submittedPromptHash ?? undefined,
       ) &&
-      typeof meta.browser?.runtime?.submittedPromptHash === "string"
-    ) {
+      typeof meta.browser?.runtime?.submittedPromptHash === "string";
+    if (sessionAnswerVerified) {
       await persistBrowserHarvest(sessionId, observed);
     }
-    if (options.writeOutputPath)
+    if (options.writeOutputPath) {
+      if (!sessionAnswerVerified)
+        throw new Error(
+          "Cannot write unverified session output; inspect oracle conversation <url> instead.",
+        );
       await maybeWriteHarvestOutput(
         options.writeOutputPath,
         meta.cwd ?? process.cwd(),
         result.answerMarkdown,
       );
+    }
     if (!options.quietOutput)
-      console.log(`Completion verified: ${observed.completionVerified}\n${result.answerMarkdown}`);
+      console.log(
+        `Session completion verified: ${sessionAnswerVerified}\n${result.answerMarkdown}`,
+      );
     return observed;
   }
   const recordedEndpoint = await sessionBrowserEndpoint(meta);

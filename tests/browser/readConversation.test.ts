@@ -292,6 +292,19 @@ test("failed Chrome close rolls back the retirement reservation", async () => {
   });
 });
 
+test("keeps the conversation when generation resumes while preserving the Chrome window", async () => {
+  const { owned, observed, closeTarget, getTargets, createTarget } = closeFixture();
+  getTargets.mockResolvedValue({ targetInfos: [{ type: "page", targetId: owned.targetId }] });
+  createTarget.mockImplementation(async () => {
+    vi.mocked(assertRetainedConversationReady).mockRejectedValue(new Error("generation resumed"));
+    return { targetId: "blank-tab" };
+  });
+  await expect(closeChatGptConversation(url, owned, observed)).rejects.toThrow(
+    "generation resumed",
+  );
+  expect(closeTarget).not.toHaveBeenCalled();
+});
+
 test("close verifies ownership and completion then closes only the owned target", async () => {
   const { owned, observed, closeTarget } = closeFixture();
   await closeChatGptConversation(url, owned, observed);

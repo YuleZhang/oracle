@@ -246,6 +246,20 @@ export async function closeChatGptConversation(
       observed.lastAssistantText,
       observed.imageSignature,
     );
+    const { targetInfos } = await Target.getTargets();
+    if (
+      !targetInfos.some((target) => target.type === "page" && target.targetId !== owned.targetId)
+    ) {
+      const replacement = await Target.createTarget({ url: "about:blank", background: noFocus });
+      if (!replacement.targetId)
+        throw new Error("Unable to preserve the shared Chrome window; its last tab was kept open.");
+    }
+    await assertRetainedConversationReady(
+      Runtime,
+      url,
+      observed.lastAssistantText,
+      observed.imageSignature,
+    );
     const { result } = await Runtime.evaluate({
       expression: buildTargetRetirementExpression(
         owned.claimId,
@@ -257,14 +271,6 @@ export async function closeChatGptConversation(
     if (result?.value !== true)
       throw new Error("Tab ownership changed or generation resumed; refusing to close.");
     reserved = true;
-    const { targetInfos } = await Target.getTargets();
-    if (
-      !targetInfos.some((target) => target.type === "page" && target.targetId !== owned.targetId)
-    ) {
-      const replacement = await Target.createTarget({ url: "about:blank", background: noFocus });
-      if (!replacement.targetId)
-        throw new Error("Unable to preserve the shared Chrome window; its last tab was kept open.");
-    }
     await assertRetainedConversationUrl(Runtime, url);
     const response = await Target.closeTarget({ targetId: owned.targetId });
     if (!response.success) throw new Error("Chrome did not confirm closing the conversation tab.");
