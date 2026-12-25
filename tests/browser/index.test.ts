@@ -14,9 +14,50 @@ import {
   shouldPreferSystemTmpDirForTest,
   shouldPreserveBrowserOnErrorForTest,
 } from "../../src/browser/index.js";
+import { buildCompletionVisibilityExpressionForTest } from "../../src/browser/actions/assistantResponse.js";
 import { resolveBrowserConfig } from "../../src/browser/config.js";
 import { redactBrowserConfigForDebugLog } from "../../src/browser/configLogging.js";
 import { BrowserAutomationError } from "../../src/oracle/errors.js";
+import { buildPromptEchoMatcher } from "../../src/browser/reattachHelpers.js";
+
+describe("prompt echo recovery", () => {
+  const prompt = "Review this change";
+  const input = {
+    answerText: prompt,
+    answerMarkdown: prompt,
+    matcher: buildPromptEchoMatcher(prompt),
+    copied: false,
+    logger: () => {},
+  };
+
+  test("waits for two repeats of the longest non-echo snapshot", async ({ onTestFinished }) => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const readSnapshot = vi
+      .fn()
+      .mockResolvedValueOnce({ text: prompt })
+      .mockResolvedValueOnce({ text: "Part" })
+      .mockResolvedValue({ text: "Complete answer" });
+    const answer = __test__.recoverPromptEcho({ ...input, readSnapshot });
+    await vi.runAllTimersAsync();
+    expect(await answer).toEqual({
+      answerText: "Complete answer",
+      answerMarkdown: "Complete answer",
+    });
+    expect(readSnapshot).toHaveBeenCalledTimes(5);
+  });
+
+  test("surfaces a terminal UI failure during echo recovery", async () => {
+    await expect(
+      __test__.recoverPromptEcho({
+        ...input,
+        readSnapshot: async () => ({ uiError: "temporary_unavailable" }),
+      }),
+    ).rejects.toMatchObject({ details: { stage: "assistant-ui-error" } });
+  });
+});
 
 describe("generated image response failures", () => {
   test("completes image generation when a detached gallery appears without answer text", async () => {
@@ -108,7 +149,15 @@ describe("shouldPreserveBrowserOnErrorForTest", () => {
     expect(classifyPreservedBrowserErrorForTest(uiError, false)).toBe("reattachable-capture");
   });
 
-  test("does not preserve assistant capture errors in headless mode", () => {
+  test("preserves an unresponsive headless tab for recovery", () => {
+    const error = new BrowserAutomationError("frozen", {
+      stage: "assistant-timeout",
+      rendererUnresponsive: true,
+    });
+    expect(shouldPreserveBrowserOnErrorForTest(error, true)).toBe(true);
+  });
+
+  test("does not preserve ordinary assistant capture errors in headless mode", () => {
     const error = new BrowserAutomationError("assistant timed out", {
       stage: "assistant-timeout",
     });
@@ -785,7 +834,7 @@ describe("ChatGPT UI warning detection", () => {
           if (expression.includes("extractAssistantTurn")) {
             return { result: { value: reloaded ? complete : partial } };
           }
-          if (expression.includes("Find the LAST assistant turn")) {
+          if (expression === buildCompletionVisibilityExpressionForTest(complete)) {
             return { result: { value: reloaded } };
           }
           return { result: { value: false } };

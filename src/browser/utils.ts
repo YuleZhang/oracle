@@ -45,7 +45,15 @@ export async function withRetries<T>(
     try {
       return await task();
     } catch (error) {
-      if (error instanceof Error && ["AbortError", "BrowserRunCancelledError"].includes(error.name))
+      if (
+        error instanceof Error &&
+        [
+          "AbortError",
+          "BrowserRunCancelledError",
+          "ThinkingEffortRollbackError",
+          "ThinkingModelUnverifiedError",
+        ].includes(error.name)
+      )
         throw error;
       if (attempt === retries) {
         throw error;

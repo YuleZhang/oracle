@@ -26,6 +26,8 @@ import {
 } from "../browser/readConversation.js";
 import { resolveAttachRunningConnection } from "../browser/attachRunning.js";
 export { RunSlots } from "./runSlots.js";
+import { isWsl } from "../browser/wslHost.js";
+import { isAuthorizedBearer } from "./bearerAuth.js";
 import { loadUserConfig } from "../config.js";
 import type { BrowserRunResult } from "../browserMode.js";
 import type {
@@ -247,8 +249,7 @@ export async function createRemoteServer(
       return;
     }
     if (req.method === "GET" && req.url === "/health") {
-      const authHeader = req.headers.authorization ?? "";
-      if (authHeader !== `Bearer ${authToken}`) {
+      if (!isAuthorizedBearer(req.headers.authorization, authToken)) {
         if (verbose) {
           logger(
             `[serve] Unauthorized /health attempt from ${formatSocket(req)} (missing/invalid token)`,
@@ -297,8 +298,7 @@ export async function createRemoteServer(
       return;
     }
 
-    const authHeader = req.headers.authorization ?? "";
-    if (authHeader !== `Bearer ${authToken}`) {
+    if (!isAuthorizedBearer(req.headers.authorization, authToken)) {
       if (verbose) {
         logger(
           `[serve] Unauthorized /runs attempt from ${formatSocket(req)} (missing/invalid token)`,
@@ -381,8 +381,8 @@ export async function createRemoteServer(
       } else if (typeof payload.prompt !== "string" || !payload.prompt.trim())
         throw new Error("Missing prompt");
       payload.options ??= {};
-      if (payload.browserConfig)
-        payload.browserConfig.url = normalizeChatgptUrl(payload.browserConfig.url, CHATGPT_URL);
+      payload.browserConfig = pickClientBrowserConfig(payload.browserConfig);
+      payload.browserConfig.url ??= CHATGPT_URL;
     } catch (error) {
       const tooLarge = error instanceof RemotePayloadTooLargeError;
       if (tooLarge && !res.destroyed && !res.headersSent) {
@@ -684,7 +684,7 @@ export async function createRemoteServer(
       // else's run. With those reachable, a bridge token is not a permission to
       // ask ChatGPT a question — it is a permission to run code here.
       payload.browserConfig = {
-        ...pickClientBrowserConfig(payload.browserConfig),
+        ...payload.browserConfig,
         ...hostBrowserConfig,
       };
       // Remote runs rely on the host's authentication policy; never accept cookie payloads from clients.
@@ -1059,8 +1059,7 @@ async function serveRemoteArtifact(params: {
   runId: string;
   artifactId: string;
 }): Promise<void> {
-  const authHeader = params.req.headers.authorization ?? "";
-  if (authHeader !== `Bearer ${params.authToken}`) {
+  if (!isAuthorizedBearer(params.req.headers.authorization, params.authToken)) {
     if (params.verbose) {
       params.logger(
         `[serve] Unauthorized artifact transfer attempt from ${formatSocket(params.req)} (missing/invalid token)`,
@@ -1359,9 +1358,26 @@ export function pickClientBrowserConfig(
   }
   for (const field of CLIENT_BROWSER_CONFIG_FIELDS) {
     const value = requested[field];
-    if (value !== undefined) {
-      (accepted as Record<string, unknown>)[field] = value;
+    if (value === undefined) continue;
+    if (field === "url" || field === "chatgptUrl" || field === "resumeConversationUrl") {
+      if (value === null) {
+        if (field !== "url") accepted[field] = null;
+        continue;
+      }
+      if (typeof value !== "string") throw new Error("Expected a conversation URL");
+      if (!value.trim()) continue;
+      const url = new URL(normalizeChatgptUrl(value, CHATGPT_URL));
+      if (
+        (url.origin !== "https://chatgpt.com" && url.origin !== "https://chat.openai.com") ||
+        url.username ||
+        url.password
+      ) {
+        throw new Error("Expected a ChatGPT conversation URL");
+      }
+      accepted[field] = url.href;
+      continue;
     }
+    (accepted as Record<string, unknown>)[field] = value;
   }
   return accepted;
 }
@@ -1480,21 +1496,6 @@ function formatSocket(req: http.IncomingMessage): string {
   return `${host}:${port}`;
 }
 
-/**
- * Addresses a client could actually reach this service on.
- *
- * A loopback bind is reachable only from this machine, so listing the host's LAN
- * and tailnet addresses there is not merely noisy — it tells an operator the
- * service is exposed when it is not, which is the wrong direction for a mistake
- * about a token that grants browser automation.
- */
-function formatReachableAddresses(bindAddress: string, port: number): string[] {
-  if (isLoopbackAddress(bindAddress)) {
-    return [`${formatHostPort(bindAddress, port)}`];
-  }
-  return formatAllInterfaceAddresses(bindAddress, port);
-}
-
 function isLoopbackAddress(address: string): boolean {
   const normalized = address
     .trim()
@@ -1507,15 +1508,14 @@ function formatHostPort(address: string, port: number): string {
   return address.includes(":") ? `[${address}]:${port}` : `${address}:${port}`;
 }
 
-function formatAllInterfaceAddresses(bindAddress: string, port: number): string[] {
+function formatReachableAddresses(bindAddress: string, port: number): string[] {
+  // A loopback bind cannot be reached through the host's other interfaces.
+  if (isLoopbackAddress(bindAddress)) return [formatHostPort(bindAddress, port)];
   const ipv4: string[] = [];
   const ipv6: string[] = [];
   if (bindAddress && bindAddress !== "::" && bindAddress !== "0.0.0.0") {
-    if (bindAddress.includes(":")) {
-      ipv6.push(`[${bindAddress}]:${port}`);
-    } else {
-      ipv4.push(`${bindAddress}:${port}`);
-    }
+    const list = bindAddress.includes(":") ? ipv6 : ipv4;
+    list.push(formatHostPort(bindAddress, port));
   }
   try {
     const interfaces = os.networkInterfaces();
@@ -1549,7 +1549,6 @@ function formatAllInterfaceAddresses(bindAddress: string, port: number): string[
   } catch {
     // network interface probing can fail in locked-down environments; ignore
   }
-  // de-dup
   return Array.from(new Set([...ipv4, ...ipv6]));
 }
 
@@ -1588,7 +1587,7 @@ async function loadLocalChatgptCookies(
     } else {
       logger(`Unable to load local ChatGPT cookies on this host: ${message}`);
     }
-    if (process.platform === "linux" && isWsl()) {
+    if (isWsl()) {
       logger(
         "WSL hint: Chrome lives under /mnt/c/Users/<you>/AppData/Local/Google/Chrome/User Data/Default; pass --browser-cookie-path to that directory if auto-detect fails.",
       );
@@ -1670,11 +1669,6 @@ function triggerLocalLoginPrompt(logger: (message: string) => void, url: string)
   } catch {
     return false;
   }
-}
-
-function isWsl(): boolean {
-  if (process.platform !== "linux") return false;
-  return Boolean(process.env.WSL_DISTRO_NAME || os.release().toLowerCase().includes("microsoft"));
 }
 
 function canSpawn(cmd: string): boolean {

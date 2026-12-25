@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-import { scopeSessionPathOption } from "../src/cli/sessionPathParsing.js";
-import "dotenv/config";
+import { scopeRootArguments } from "../src/cli/rootArguments.js";
+import { prepareArguments } from "../src/cli/arguments.js";
+import { runMcpCli } from "../src/cli/mcpCommand.js";
 import { fileURLToPath } from "node:url";
 import { Command, Option } from "commander";
 import type { OptionValues } from "commander";
@@ -36,6 +37,7 @@ import {
   normalizeModelOption,
   normalizeBaseUrl,
   resolveApiModel,
+  resolveEngineModel,
   inferModelFromLabel,
   parseHeartbeatOption,
   parseTimeoutOption,
@@ -44,7 +46,7 @@ import {
   dedupePathInputs,
 } from "../src/cli/options.js";
 import { copyToClipboard } from "../src/cli/clipboard.js";
-import { isGpt6ProAlias } from "../src/cli/browserConfig.js";
+import { DEFAULT_BROWSER_MODEL, type BrowserFlagOptions } from "../src/cli/browserConfig.js";
 import { buildMarkdownBundle } from "../src/cli/markdownBundle.js";
 import {
   detachedCancellationExitCode,
@@ -66,7 +68,7 @@ import { formatCompactNumber } from "../src/cli/format.js";
 import { formatIntroLine } from "../src/cli/tagline.js";
 import { warnIfOversizeBundle } from "../src/cli/bundleWarnings.js";
 import { formatRenderedMarkdown } from "../src/cli/renderOutput.js";
-import { resolveRenderFlag, resolveRenderPlain } from "../src/cli/renderFlags.js";
+
 import { resolveGeminiModelId } from "../src/oracle/geminiModels.js";
 import type { StatusOptions } from "../src/cli/sessionCommand.js";
 import { formatCliError, isErrorLogged } from "../src/cli/errorUtils.js";
@@ -77,7 +79,7 @@ import {
   deriveNotificationSettingsFromMetadata,
   type NotificationSettings,
 } from "../src/cli/notifier.js";
-import { loadUserConfig, type UserConfig } from "../src/config.js";
+import { loadUserConfig } from "../src/config.js";
 import { shouldBlockDuplicatePrompt } from "../src/cli/duplicatePromptGuard.js";
 import { resolveRemoteServiceConfig } from "../src/remote/remoteServiceConfig.js";
 import { resolveConfiguredMaxFileSizeBytes } from "../src/cli/fileSize.js";
@@ -89,12 +91,12 @@ import { buildSessionLifecycle, formatSessionLifecycleBlock } from "../src/cli/s
 import {
   buildDetachedPerfTraceEnv,
   createPerfTrace,
-  isTraceValueFlag,
+  type PerfTrace,
 } from "../src/cli/perfTrace.js";
 import { resolveBrowserFollowupReference } from "../src/cli/followup.js";
 import { BrowserRunCancelledError } from "../src/oracle/errors.js";
 
-interface CliOptions extends OptionValues {
+interface CliOptions extends OptionValues, BrowserFlagOptions {
   prompt?: string;
   message?: string;
   file?: string[];
@@ -104,7 +106,6 @@ interface CliOptions extends OptionValues {
   path?: string[];
   paths?: string[];
   render?: boolean;
-  model: string;
   models?: string[];
   reasoningEffort?: ReasoningEffort;
   reasoningMode?: ReasoningMode;
@@ -117,7 +118,7 @@ interface CliOptions extends OptionValues {
   silent?: boolean;
   search?: boolean;
   preview?: boolean | string;
-  previewMode?: PreviewMode;
+  renderPlain?: boolean;
   apiKey?: string;
   session?: string;
   execSession?: string;
@@ -134,46 +135,11 @@ interface CliOptions extends OptionValues {
   httpTimeout?: number;
   zombieTimeout?: number;
   zombieLastActivity?: boolean;
-  browserChromeProfile?: string;
-  browserChromePath?: string;
-  browserCookiePath?: string;
-  browserAttachRunning?: boolean;
-  chatgptUrl?: string;
-  browserUrl?: string;
-  browserTimeout?: string;
-  browserInputTimeout?: string;
-  browserApprovalWait?: string;
-  browserAttachmentTimeout?: string;
-  browserProfileLockTimeout?: string;
-  browserMaxConcurrentTabs?: string;
-  browserCookieWait?: string;
-  browserCookieSync?: boolean;
-  browserNoCookieSync?: boolean;
-  browserInlineCookiesFile?: string;
-  browserCookieNames?: string;
-  browserInlineCookies?: string;
-  browserHeadless?: boolean;
-  browserHideWindow?: boolean;
-  browserNoFocus?: boolean;
-  browserKeepBrowser?: boolean;
-  browserTab?: string;
-  browserModelStrategy?: "select" | "current" | "ignore";
-  browserManualLogin?: boolean;
-  browserManualLoginProfileDir?: string;
-  copyProfile?: string;
-  browserThinkingTime?: "light" | "standard" | "extended" | "extra-high" | "pro" | "heavy";
-  browserCaptureProviderNative?: boolean;
-  browserResearch?: "off" | "search" | "deep";
   browserFollowUp?: string[];
-  browserAllowCookieErrors?: boolean;
-  browserAttachments?: string;
+  browserAttachments?: RunOracleOptions["browserAttachments"];
   browserInlineFiles?: boolean;
   browserBundleFiles?: boolean;
   browserBundleFormat?: "auto" | "text" | "zip";
-  remoteChrome?: string;
-  browserPort?: number;
-  browserDebugPort?: number;
-  remoteHost?: string;
   remoteToken?: string;
   youtube?: string;
   generateImage?: string;
@@ -182,13 +148,13 @@ interface CliOptions extends OptionValues {
   aspect?: string;
   geminiShowThoughts?: boolean;
   geminiFallback?: boolean;
+  geminiBrowserMode?: "auto" | "http" | "dom";
   copyMarkdown?: boolean;
   copy?: boolean;
-  verbose?: boolean;
   debugHelp?: boolean;
   heartbeat?: number;
   status?: boolean;
-  dryRun?: boolean;
+  dryRun?: boolean | PreviewMode;
   route?: boolean;
   preflight?: boolean;
   perfTrace?: boolean;
@@ -236,39 +202,23 @@ const LEGACY_FLAG_ALIASES = new Map<string, string>([
   ["--[no-]notify-sound", "--notify-sound"],
   ["--[no-]background", "--background"],
 ]);
-const legacyNormalizedArgv = process.argv.map((arg, index) => {
-  if (index < 2) return arg;
+const rawArgs = process.argv.slice(2);
+const delimiter = rawArgs.indexOf("--");
+const userCliArgs = rawArgs.map((arg, index) => {
+  if (delimiter !== -1 && index >= delimiter) return arg;
+  if (arg.startsWith("--perf-trace=")) return arg.replace("--perf-trace=", "--perf-trace-path=");
   return LEGACY_FLAG_ALIASES.get(arg) ?? arg;
 });
-const rawCliArgs = legacyNormalizedArgv.slice(2);
-const hasCliEntrypointArg = rawCliArgs[0] === CLI_ENTRYPOINT;
-const originalUserCliArgs = hasCliEntrypointArg ? rawCliArgs.slice(1) : rawCliArgs;
-const perfTraceArgs = normalizePerfTraceArgs(originalUserCliArgs);
-const userCliArgs = perfTraceArgs.args;
-const normalizedArgv = [
-  ...legacyNormalizedArgv.slice(0, 2),
-  ...(hasCliEntrypointArg ? [CLI_ENTRYPOINT] : []),
-  ...userCliArgs,
-];
 const routingCliArgs = stripPerfTraceArgs(userCliArgs);
 const isTty = process.stdout.isTTY;
-const perfTrace = createPerfTrace({
-  value: perfTraceArgs.value,
-  argv: userCliArgs,
-  version: VERSION,
-});
-process.once("exit", (code) => {
-  try {
-    perfTrace.flush(code);
-  } catch (error) {
-    console.error(`Failed to write perf trace: ${error instanceof Error ? error.message : error}`);
-  }
-});
+let perfTrace: PerfTrace;
+let traceValue: boolean | string | undefined;
 
 function stripPerfTraceArgs(args: string[]): string[] {
   const stripped: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
+    if (arg === "--") return stripped.concat(args.slice(index));
     if (arg === "--perf-trace") continue;
     if (arg === "--perf-trace-path") {
       index += 1;
@@ -278,65 +228,6 @@ function stripPerfTraceArgs(args: string[]): string[] {
     stripped.push(arg);
   }
   return stripped;
-}
-
-function normalizePerfTraceArgs(args: string[]): {
-  args: string[];
-  error?: string;
-  value?: boolean | string;
-} {
-  const normalized: string[] = [];
-  let skipNextValue = false;
-  let value: boolean | string | undefined;
-
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index];
-    if (skipNextValue) {
-      normalized.push(arg);
-      skipNextValue = false;
-      continue;
-    }
-    if (arg === "--") {
-      normalized.push(...args.slice(index));
-      break;
-    }
-    if (arg.startsWith("--perf-trace=")) {
-      const tracePath = arg.slice("--perf-trace=".length);
-      if (tracePath) {
-        normalized.push("--perf-trace", "--perf-trace-path", tracePath);
-        value = tracePath;
-      } else {
-        normalized.push("--perf-trace");
-        value = true;
-      }
-      continue;
-    }
-    if (arg === "--perf-trace-path") {
-      const tracePath = args[index + 1];
-      if (!tracePath || tracePath.startsWith("-")) {
-        return { args: normalized, error: "option '--perf-trace-path <path>' argument missing" };
-      }
-      normalized.push(arg, tracePath);
-      value = tracePath;
-      index += 1;
-      continue;
-    }
-    if (arg.startsWith("--perf-trace-path=") && !arg.slice("--perf-trace-path=".length)) {
-      return { args: normalized, error: "option '--perf-trace-path <path>' argument missing" };
-    }
-    if (arg.startsWith("--perf-trace-path=")) {
-      value = arg.slice("--perf-trace-path=".length);
-    } else if (arg === "--perf-trace") {
-      value ??= true;
-    }
-
-    normalized.push(arg);
-    const equalsIndex = arg.indexOf("=");
-    const flag = equalsIndex >= 0 ? arg.slice(0, equalsIndex) : arg;
-    skipNextValue = equalsIndex < 0 && isTraceValueFlag(flag);
-  }
-
-  return { args: normalized, value };
 }
 
 const doctorArgIndex = routingCliArgs.indexOf("doctor");
@@ -353,9 +244,32 @@ const suppressIntro =
 
 const program = new Command();
 let introPrinted = false;
-program.hook("preAction", (_thisCommand, actionCommand) => {
+program.hook("preAction", async (_thisCommand, actionCommand) => {
+  const { clear, clean, model } = actionCommand.optsWithGlobals<StatusOptions>();
+  if ((clear || clean) && model) {
+    actionCommand.error(
+      "error: --clear cannot filter by --model. Omit --clear to list matching sessions.",
+    );
+  }
+  await import("dotenv/config");
+  const opts = program.opts<CliOptions>();
+  traceValue = opts.perfTracePath ?? (opts.perfTrace || undefined);
+  perfTrace = createPerfTrace({ value: traceValue, argv: userCliArgs, version: VERSION });
+  process.once("exit", (code) => {
+    try {
+      perfTrace.flush(code);
+    } catch (error) {
+      console.error(
+        `Failed to write perf trace: ${error instanceof Error ? error.message : error}`,
+      );
+    }
+  });
   perfTrace.mark("pre-action", { command: actionCommand.name() || "root" });
   if (suppressIntro) return;
+  if (actionCommand === program) {
+    const { dryRun, preview } = program.opts<CliOptions>();
+    if ((dryRun || preview) === "json") return;
+  }
   if (introPrinted) return;
   console.log(formatIntroLine(VERSION, { env: process.env, richTty: isTty }));
   introPrinted = true;
@@ -363,9 +277,6 @@ program.hook("preAction", (_thisCommand, actionCommand) => {
 applyHelpStyling(program, VERSION, isTty);
 program.hook("preAction", async (thisCommand, actionCommand) => {
   if (actionCommand !== program) {
-    return;
-  }
-  if (routingCliArgs.some((arg) => arg === "--help" || arg === "-h")) {
     return;
   }
   if (routingCliArgs.length === 0) {
@@ -454,13 +365,13 @@ program
   .option("-s, --slug <words>", "Custom session slug (3-5 words).")
   .option(
     "-m, --model <model>",
-    "Model to target (gpt-5.5-pro default). GPT-5.6 aliases gpt-5.6 and gpt-5.6-sol work with the OpenAI API or ChatGPT browser. In browser mode, generic Pro aliases follow the current GPT-5.6 Sol target; use explicit gpt-5.5-pro to pin GPT-5.5. Retired GPT-5.2 base/Instant/Thinking aliases are API-only. Other API targets include gpt-5.1-codex, gpt-5.2, gpt-5.2-instant, Gemini, Claude, and custom model IDs.",
+    "Model to target (browser default: gpt-6-pro; API default follows the current model catalog). Explicit model IDs and provider aliases remain available. Browser models require matching visible picker evidence; see oracle docs models.",
     normalizeModelOption,
   )
   .addOption(
     new Option(
       "--models <models>",
-      'Comma-separated API model list to query in parallel (e.g., "gpt-5.5-pro,gemini-3-pro").',
+      'Comma-separated API model list to query in parallel (e.g., "gpt-6.3-astra,gemini-4-carbon").',
     )
       .argParser(collectModelList)
       .default([]),
@@ -468,13 +379,13 @@ program
   .addOption(
     new Option(
       "--reasoning-effort <effort>",
-      "Reasoning effort for GPT-6 Astra and GPT-5.6 API models (Astra requires low or higher).",
+      "Reasoning effort for GPT-6, GPT-5.6, and Claude 5 API models (Astra requires low or higher).",
     ).choices(["none", "low", "medium", "high", "xhigh", "max"]),
   )
   .addOption(
     new Option(
       "--reasoning-mode <mode>",
-      'Responses API reasoning execution mode for GPT-6 Astra and GPT-5.6 models ("standard" or "pro").',
+      'Responses API reasoning mode ("standard" or "pro"). GPT-6.3 Astra supports standard only.',
     ).choices(["standard", "pro"]),
   )
   .addOption(
@@ -835,8 +746,8 @@ program
   .addOption(
     new Option(
       "--browser-model-strategy <mode>",
-      "ChatGPT model picker strategy: select (default) switches to the requested model, current keeps the active model, ignore skips the picker entirely.",
-    ).choices(["select", "current", "ignore"]),
+      "ChatGPT model picker strategy: select (default) switches models, strict also requires an observed model label, current keeps the active model, ignore skips the picker.",
+    ).choices(["select", "strict", "current", "ignore"]),
   )
   .addOption(
     new Option(
@@ -954,6 +865,12 @@ program
       "--gemini-show-thoughts",
       "Display Gemini thinking process (Gemini web/cookie mode only).",
     ).default(false),
+  )
+  .addOption(
+    new Option(
+      "--gemini-browser-mode <mode>",
+      "Gemini browser transport: auto preserves existing routing; http forces the cookie client; dom explicitly opts into experimental text-only thinking UI automation (local Chrome only).",
+    ).choices(["auto", "http", "dom"]),
   )
   .option(
     "--no-gemini-fallback",
@@ -1454,84 +1371,77 @@ program
 
 function buildRunOptions(
   options: ResolvedCliOptions,
-  overrides: Partial<RunOracleOptions> = {},
+  { previewMode, background }: Pick<RunOracleOptions, "previewMode" | "background">,
 ): RunOracleOptions {
   if (!options.prompt) {
     throw new Error("Prompt is required.");
   }
-  const normalizedBaseUrl = normalizeBaseUrl(overrides.baseUrl ?? options.baseUrl);
-  const timeoutSeconds =
-    overrides.timeoutSeconds ?? (options.timeout as number | "auto" | undefined);
+  const timeoutSeconds = options.timeout;
   const resolvedTimeoutMs =
     typeof timeoutSeconds === "number" && Number.isFinite(timeoutSeconds) && timeoutSeconds > 0
       ? timeoutSeconds * 1000
       : undefined;
-  const httpTimeoutMs = overrides.httpTimeoutMs ?? options.httpTimeout ?? resolvedTimeoutMs;
-  const zombieTimeoutMs = overrides.zombieTimeoutMs ?? options.zombieTimeout ?? resolvedTimeoutMs;
+  const httpTimeoutMs = options.httpTimeout ?? resolvedTimeoutMs;
+  const zombieTimeoutMs = options.zombieTimeout ?? resolvedTimeoutMs;
   const partialMode = options.allowPartial ? "ok" : options.partial;
-  const azure =
-    options.azureEndpoint || overrides.azure?.endpoint
-      ? {
-          endpoint: overrides.azure?.endpoint ?? options.azureEndpoint,
-          deployment: overrides.azure?.deployment ?? options.azureDeployment,
-          apiVersion: overrides.azure?.apiVersion ?? options.azureApiVersion,
-        }
-      : undefined;
+  const azure = options.azureEndpoint
+    ? {
+        endpoint: options.azureEndpoint,
+        deployment: options.azureDeployment,
+        apiVersion: options.azureApiVersion,
+      }
+    : undefined;
 
   return {
     prompt: options.prompt,
     model: options.model,
-    models: overrides.models ?? options.models,
-    reasoningEffort: overrides.reasoningEffort ?? options.reasoningEffort,
-    reasoningMode: overrides.reasoningMode ?? options.reasoningMode,
-    previousResponseId: overrides.previousResponseId ?? options.previousResponseId,
-    browserResumeConversationUrl:
-      overrides.browserResumeConversationUrl ?? options.browserResumeConversationUrl,
-    effectiveModelId: overrides.effectiveModelId ?? options.effectiveModelId ?? options.model,
-    modelOverrides: overrides.modelOverrides ?? options.modelOverrides,
-    file: overrides.file ?? options.file ?? [],
-    maxFileSizeBytes: overrides.maxFileSizeBytes ?? options.maxFileSizeBytes,
-    slug: overrides.slug ?? options.slug,
-    filesReport: overrides.filesReport ?? options.filesReport,
-    maxInput: overrides.maxInput ?? options.maxInput,
-    maxOutput: overrides.maxOutput ?? options.maxOutput,
-    system: overrides.system ?? options.system,
+    models: options.models,
+    reasoningEffort: options.reasoningEffort,
+    reasoningMode: options.reasoningMode,
+    previousResponseId: options.previousResponseId,
+    browserResumeConversationUrl: options.browserResumeConversationUrl,
+    effectiveModelId: options.effectiveModelId ?? options.model,
+    modelOverrides: options.modelOverrides,
+    file: options.file ?? [],
+    maxFileSizeBytes: options.maxFileSizeBytes,
+    slug: options.slug,
+    filesReport: options.filesReport,
+    maxInput: options.maxInput,
+    maxOutput: options.maxOutput,
+    system: options.system,
     timeoutSeconds,
     httpTimeoutMs,
     zombieTimeoutMs,
-    zombieUseLastActivity: overrides.zombieUseLastActivity ?? options.zombieLastActivity,
+    zombieUseLastActivity: options.zombieLastActivity,
     partialMode,
-    silent: overrides.silent ?? options.silent,
-    search: overrides.search ?? options.search,
-    preview: overrides.preview ?? undefined,
-    previewMode: overrides.previewMode ?? options.previewMode,
-    apiKey: overrides.apiKey ?? options.apiKey,
-    provider: overrides.provider ?? options.provider,
-    baseUrl: normalizedBaseUrl,
+    silent: options.silent,
+    search: options.search,
+    preview: previewMode !== undefined,
+    previewMode,
+    apiKey: options.apiKey,
+    provider: options.provider,
+    baseUrl: normalizeBaseUrl(options.baseUrl),
     azure,
-    sessionId: overrides.sessionId ?? options.sessionId,
-    verbose: overrides.verbose ?? options.verbose,
-    heartbeatIntervalMs:
-      overrides.heartbeatIntervalMs ?? resolveHeartbeatIntervalMs(options.heartbeat),
-    browserAttachments:
-      overrides.browserAttachments ??
-      (options.browserAttachments as "auto" | "never" | "always" | undefined) ??
-      "auto",
-    browserInlineFiles: overrides.browserInlineFiles ?? options.browserInlineFiles ?? false,
-    browserBundleFiles: overrides.browserBundleFiles ?? options.browserBundleFiles ?? false,
-    browserBundleFormat: overrides.browserBundleFormat ?? options.browserBundleFormat ?? "auto",
-    generateImage: overrides.generateImage ?? options.generateImage,
-    youtube: overrides.youtube ?? options.youtube,
-    editImage: overrides.editImage ?? options.editImage,
-    aspectRatio: overrides.aspectRatio ?? options.aspect,
-    geminiShowThoughts: overrides.geminiShowThoughts ?? options.geminiShowThoughts,
-    geminiAllowModelFallback: overrides.geminiAllowModelFallback ?? options.geminiFallback,
-    outputPath: overrides.outputPath ?? options.output,
-    browserFollowUps: overrides.browserFollowUps ?? options.browserFollowUp ?? [],
-    background: overrides.background ?? undefined,
-    renderPlain: overrides.renderPlain ?? options.renderPlain ?? false,
-    writeOutputPath: overrides.writeOutputPath ?? options.writeOutputPath,
-    writeArtifacts: overrides.writeArtifacts ?? options.writeArtifacts ?? false,
+    sessionId: options.sessionId,
+    verbose: options.verbose,
+    heartbeatIntervalMs: resolveHeartbeatIntervalMs(options.heartbeat),
+    browserAttachments: options.browserAttachments ?? "auto",
+    browserInlineFiles: options.browserInlineFiles ?? false,
+    browserBundleFiles: options.browserBundleFiles ?? false,
+    browserBundleFormat: options.browserBundleFormat ?? "auto",
+    generateImage: options.generateImage,
+    youtube: options.youtube,
+    editImage: options.editImage,
+    aspectRatio: options.aspect,
+    geminiShowThoughts: options.geminiShowThoughts,
+    geminiAllowModelFallback: options.geminiFallback,
+    geminiBrowserMode: options.geminiBrowserMode,
+    outputPath: options.output,
+    browserFollowUps: options.browserFollowUp ?? [],
+    background,
+    renderPlain: options.renderPlain ?? false,
+    writeOutputPath: options.writeOutputPath,
+    writeArtifacts: options.writeArtifacts ?? false,
   };
 }
 
@@ -1714,9 +1624,6 @@ async function resolveFollowupReference(
   followupModel?: string,
 ): Promise<FollowupResolution> {
   const trimmed = value.trim();
-  if (trimmed.length === 0) {
-    throw new Error("--followup requires a session id or response id.");
-  }
   if (trimmed.startsWith("resp_")) {
     return { responseId: trimmed };
   }
@@ -1835,6 +1742,7 @@ function buildRunOptionsFromMetadata(metadata: SessionMetadata): RunOracleOption
     aspectRatio: stored.aspectRatio,
     geminiShowThoughts: stored.geminiShowThoughts,
     geminiAllowModelFallback: stored.geminiAllowModelFallback,
+    geminiBrowserMode: stored.geminiBrowserMode,
     outputPath: stored.outputPath,
     browserFollowUps: stored.browserFollowUps,
     background: stored.background,
@@ -1871,6 +1779,7 @@ async function runRootCommand(options: CliOptions): Promise<void> {
     throw new Error("--models cannot be combined with --model.");
   }
   const previewMode = resolvePreviewMode(options.dryRun || options.preview);
+  const info = previewMode === "json" ? console.error : console.log;
   const mergedFileInputs = mergePathLikeOptions(
     options.file,
     options.include,
@@ -1883,17 +1792,12 @@ async function runRootCommand(options: CliOptions): Promise<void> {
     if (duplicates.length > 0) {
       const preview = duplicates.slice(0, 8).join(", ");
       const suffix = duplicates.length > 8 ? ` (+${duplicates.length - 8} more)` : "";
-      console.log(chalk.dim(`Ignoring duplicate --file inputs: ${preview}${suffix}`));
+      info(chalk.dim(`Ignoring duplicate --file inputs: ${preview}${suffix}`));
     }
     options.file = deduped;
   }
   const copyMarkdown = options.copyMarkdown || options.copy;
-  const renderMarkdown = resolveRenderFlag(options.render, options.renderMarkdown);
-  const renderPlain = resolveRenderPlain(
-    options.renderPlain,
-    options.render,
-    options.renderMarkdown,
-  );
+  const renderMarkdown = Boolean(options.render || options.renderMarkdown);
 
   const applyRetentionOption = (): void => {
     if (optionUsesDefault("retainHours") && typeof userConfig.sessionRetentionHours === "number") {
@@ -1918,7 +1822,7 @@ async function runRootCommand(options: CliOptions): Promise<void> {
   const remoteHost = remoteConfig.host;
   const remoteToken = remoteConfig.token;
   if (remoteHost) {
-    console.log(chalk.dim(`Remote browser host detected: ${remoteHost}`));
+    info(chalk.dim(`Remote browser host detected: ${remoteHost}`));
   }
 
   if (routingCliArgs.length === 0) {
@@ -1930,12 +1834,11 @@ async function runRootCommand(options: CliOptions): Promise<void> {
     program.outputHelp();
     return;
   }
-  if (options.debugHelp) {
-    printDebugHelp(program.name());
-    return;
-  }
-  if (options.dryRun && renderMarkdown) {
+  if (previewMode && renderMarkdown) {
     throw new Error("--dry-run cannot be combined with --render-markdown.");
+  }
+  if (previewMode && copyMarkdown) {
+    throw new Error("--dry-run cannot be combined with --copy-markdown.");
   }
 
   if (!multiModelProvided && optionUsesDefault("model") && userConfig.model) {
@@ -1955,16 +1858,15 @@ async function runRootCommand(options: CliOptions): Promise<void> {
   }
 
   const providerMode = resolveApiProviderMode(options);
-  // Engine discovery must not apply API-only validation to browser aliases.
   const engineModelInputs = multiModelProvided
     ? options.models!
     : [normalizeModelOption(options.model) || DEFAULT_MODEL];
   const engineModels = Array.from(
     new Set(
-      engineModelInputs.map((entry) =>
-        isGpt6ProAlias(entry) && !options.route && !options.preflight
-          ? ("gpt-6-pro" as ModelName)
-          : resolveApiModel(entry),
+      engineModelInputs.map(
+        options.route || options.preflight || multiModelProvided
+          ? resolveApiModel
+          : resolveEngineModel,
       ),
     ),
   );
@@ -2072,7 +1974,7 @@ async function runRootCommand(options: CliOptions): Promise<void> {
     engine = "api";
   }
   if (options.browser) {
-    console.log(chalk.yellow("`--browser` is deprecated; use `--engine browser` instead."));
+    info(chalk.yellow("`--browser` is deprecated; use `--engine browser` instead."));
   }
 
   if (remoteHost && engine !== "browser") {
@@ -2085,20 +1987,18 @@ async function runRootCommand(options: CliOptions): Promise<void> {
     throw new Error("--browser-tab requires --engine browser.");
   }
 
-  const normalizedMultiModels: ModelName[] = multiModelProvided
-    ? Array.from(new Set(options.models!.map((entry) => resolveApiModel(entry))))
-    : [];
+  const normalizedMultiModels = multiModelProvided ? engineModels : [];
   const cliModelArg =
-    normalizeModelOption(options.model) || (multiModelProvided ? "" : DEFAULT_MODEL);
+    normalizeModelOption(options.model) ||
+    (multiModelProvided ? "" : engine === "browser" ? DEFAULT_BROWSER_MODEL : DEFAULT_MODEL);
   const resolvedModelCandidate: ModelName = multiModelProvided
     ? normalizedMultiModels[0]
     : engine === "browser"
       ? inferModelFromLabel(cliModelArg || DEFAULT_MODEL)
       : resolveApiModel(cliModelArg || DEFAULT_MODEL);
-  const primaryModelCandidate = normalizedMultiModels[0] ?? resolvedModelCandidate;
-  const isGemini = primaryModelCandidate.startsWith("gemini");
-  const isCodex = primaryModelCandidate.startsWith("gpt-5.1-codex");
-  const isClaude = primaryModelCandidate.startsWith("claude");
+  const isGemini = resolvedModelCandidate.startsWith("gemini");
+  const isCodex = resolvedModelCandidate.startsWith("gpt-5.1-codex");
+  const isClaude = resolvedModelCandidate.startsWith("claude");
   const userForcedBrowser = options.browser || options.engine === "browser";
   const browserExplicitlyRequested = browserEngineRequested;
   const isBrowserCompatible = (model: string) =>
@@ -2116,11 +2016,11 @@ async function runRootCommand(options: CliOptions): Promise<void> {
     engine = "api";
   }
   if (isClaude && engine === "browser") {
-    console.log(chalk.dim("Browser engine is not supported for Claude models; switching to API."));
+    info(chalk.dim("Browser engine is not supported for Claude models; switching to API."));
     engine = "api";
   }
   if (isCodex && engine === "browser") {
-    console.log(chalk.dim("Browser engine is not supported for gpt-5.1-codex; switching to API."));
+    info(chalk.dim("Browser engine is not supported for gpt-5.1-codex; switching to API."));
     engine = "api";
   }
   if (normalizedMultiModels.length > 0) {
@@ -2129,8 +2029,11 @@ async function runRootCommand(options: CliOptions): Promise<void> {
   if (remoteHost && normalizedMultiModels.length > 0) {
     throw new Error("--remote-host does not support --models yet. Use API engine locally instead.");
   }
-  const resolvedModel: ModelName =
-    normalizedMultiModels[0] ?? (isGemini ? resolveApiModel(cliModelArg) : resolvedModelCandidate);
+  // Keep explicit Gemini IDs, including browser-only Deep Think, through label inference.
+  const resolvedModel = isGemini ? engineModels[0] : resolvedModelCandidate;
+  if (options.geminiBrowserMode && (engine !== "browser" || !isGemini)) {
+    throw new Error("--gemini-browser-mode requires --engine browser and a Gemini model.");
+  }
   // A user-config apiModel override (known models only) wins over Gemini alias
   // remapping and the bundled apiModel, so it becomes the on-wire request id.
   const apiModelOverrides = engine === "api" ? userConfig.modelOverrides : undefined;
@@ -2162,7 +2065,7 @@ async function runRootCommand(options: CliOptions): Promise<void> {
   // silently filter legacy session/status lookups.
   const explicitModelFilter =
     program.getOptionValueSource("model") === "cli" ? options.model : undefined;
-  if (options.status) {
+  if (options.status || options.session) {
     if (options.verboseRender) {
       process.env.ORACLE_VERBOSE_RENDER = "1";
     }
@@ -2181,15 +2084,6 @@ async function runRootCommand(options: CliOptions): Promise<void> {
     return;
   }
 
-  if (options.session) {
-    if (options.verboseRender) {
-      process.env.ORACLE_VERBOSE_RENDER = "1";
-    }
-    const { attachSession } = await import("../src/cli/sessionDisplay.js");
-    await attachSession(options.session, { model: explicitModelFilter, renderMarkdown });
-    return;
-  }
-
   if (options.execSession) {
     await waitForDetachedStartGate();
     await executeSession(options.execSession);
@@ -2201,7 +2095,12 @@ async function runRootCommand(options: CliOptions): Promise<void> {
       throw new Error("Prompt is required when using --render-markdown or --copy-markdown.");
     }
     const bundle = await buildMarkdownBundle(
-      { prompt: options.prompt, file: options.file, system: options.system },
+      {
+        prompt: options.prompt,
+        file: options.file,
+        system: options.system,
+        maxFileSizeBytes: resolvedOptions.maxFileSizeBytes,
+      },
       { cwd: process.cwd() },
     );
     const modelConfig = isKnownModel(resolvedModel)
@@ -2221,7 +2120,7 @@ async function runRootCommand(options: CliOptions): Promise<void> {
     const warnThreshold = Math.min(196_000, modelConfig.inputLimit ?? 196_000);
     warnIfOversizeBundle(estimatedTokens, warnThreshold, console.log);
     if (renderMarkdown) {
-      const output = renderPlain
+      const output = options.renderPlain
         ? bundle.markdown
         : await formatRenderedMarkdown(bundle.markdown, { richTty: isTty });
       // Trim trailing newlines from the rendered bundle so we print exactly one blank before the summary line.
@@ -2296,6 +2195,12 @@ async function runRootCommand(options: CliOptions): Promise<void> {
   if (options.reasoningMode && engine !== "api") {
     throw new Error("--reasoning-mode requires --engine api.");
   }
+  if (resolvedOptions.reasoningMode && engine === "api") {
+    const { assertSupportedReasoningMode } = await import("../src/oracle/run.js");
+    for (const model of normalizedMultiModels.length ? normalizedMultiModels : [activeModel]) {
+      assertSupportedReasoningMode(model, resolvedOptions.reasoningMode);
+    }
+  }
   if (options.reasoningEffort && engine !== "api") {
     throw new Error("--reasoning-effort requires --engine api.");
   }
@@ -2328,71 +2233,39 @@ async function runRootCommand(options: CliOptions): Promise<void> {
       : config;
   })();
 
-  if (previewMode) {
-    if (!options.prompt) {
-      throw new Error("Prompt is required when using --dry-run/preview.");
-    }
-    if (userConfig.promptSuffix) {
-      options.prompt = `${options.prompt.trim()}\n${userConfig.promptSuffix}`;
-    }
-    resolvedOptions.prompt = options.prompt;
-    const runOptions = buildRunOptions(resolvedOptions, {
-      preview: true,
-      previewMode,
-      baseUrl: resolvedBaseUrl,
-    });
-    if (engine === "browser") {
-      const { runBrowserPreview } = await import("../src/cli/dryRun.js");
-      await runBrowserPreview(
-        {
-          runOptions,
-          cwd: process.cwd(),
-          version: VERSION,
-          previewMode,
-          log: console.log,
-          browserConfig,
-        },
-        {},
-      );
-      return;
-    }
-    // API dry-run/preview path
-    validateApiProviderRoutingForCli(runOptions);
-    const { runDryRunSummary } = await import("../src/cli/dryRun.js");
-    if (previewMode === "summary") {
-      await runDryRunSummary(
-        {
-          engine,
-          runOptions,
-          cwd: process.cwd(),
-          version: VERSION,
-          log: console.log,
-        },
-        {},
-      );
-      return;
-    }
-    await runDryRunSummary(
-      {
-        engine,
-        runOptions,
-        cwd: process.cwd(),
-        version: VERSION,
-        log: console.log,
-      },
-      {},
-    );
-    return;
-  }
-
   if (!options.prompt) {
-    throw new Error("Prompt is required when starting a new session.");
+    throw new Error(
+      previewMode
+        ? "Prompt is required when using --dry-run/preview."
+        : "Prompt is required when starting a new session.",
+    );
   }
 
   if (userConfig.promptSuffix) {
     options.prompt = `${options.prompt.trim()}\n${userConfig.promptSuffix}`;
   }
   resolvedOptions.prompt = options.prompt;
+
+  if (previewMode) {
+    const runOptions = buildRunOptions(resolvedOptions, {
+      previewMode,
+      background: resolvedOptions.background ?? userConfig.background,
+    });
+    if (engine === "api") validateApiProviderRoutingForCli(runOptions);
+    const { runDryRunSummary } = await import("../src/cli/dryRun.js");
+    await runDryRunSummary({
+      engine,
+      runOptions,
+      cwd: process.cwd(),
+      version: VERSION,
+      log: info,
+      writeJson: console.log,
+      browserConfig,
+      previewMode,
+    });
+    return;
+  }
+
   const duplicateBlocked = await shouldBlockDuplicatePrompt({
     prompt: resolvedOptions.prompt,
     browserFollowUps: resolvedOptions.browserFollowUp,
@@ -2443,33 +2316,7 @@ async function runRootCommand(options: CliOptions): Promise<void> {
     }
   }
 
-  if (options.dryRun) {
-    const baseRunOptions = buildRunOptions(resolvedOptions, {
-      preview: false,
-      previewMode: undefined,
-      baseUrl: resolvedBaseUrl,
-    });
-    const { runDryRunSummary } = await import("../src/cli/dryRun.js");
-    await runDryRunSummary(
-      {
-        engine,
-        runOptions: baseRunOptions,
-        cwd: process.cwd(),
-        version: VERSION,
-        log: console.log,
-        browserConfig,
-      },
-      {},
-    );
-    return;
-  }
-
-  // Decide whether the original CLI stays attached until completion:
-  // - explicit --wait / --no-wait wins
-  // - otherwise stay attached for fast models and browser runs
-  // Local Pro browser work may still use a detached worker so CLI interruption
-  // cannot terminate the browser controller.
-  let waitPreference = resolveWaitFlag({
+  let waitPreference = resolveWaitPreference({
     waitFlag: options.wait,
     model: activeModel,
     engine,
@@ -2482,21 +2329,12 @@ async function runRootCommand(options: CliOptions): Promise<void> {
 
   await sessionStore.ensureStorage();
   const baseRunOptions = buildRunOptions(resolvedOptions, {
-    preview: false,
-    previewMode: undefined,
     background: resolvedOptions.background ?? userConfig.background,
-    baseUrl: resolvedBaseUrl,
   });
   if (sessionMode === "api") {
     validateApiProviderRoutingForCli(baseRunOptions);
   }
   enforceBrowserSearchFlag(baseRunOptions, sessionMode, console.log);
-  if (sessionMode === "browser" && baseRunOptions.search === false) {
-    console.log(
-      chalk.dim("Note: search is not available in browser engine; ignoring search=false."),
-    );
-    baseRunOptions.search = undefined;
-  }
   const sessionMeta = await sessionStore.createSession(
     {
       ...baseRunOptions,
@@ -2515,17 +2353,50 @@ async function runRootCommand(options: CliOptions): Promise<void> {
     sessionId: sessionMeta.id,
     effectiveModelId: resolvedOptions.effectiveModelId ?? effectiveModelId,
   };
-  const disableDetachEnv = process.env.ORACLE_NO_DETACH === "1";
+  await startCliSession({
+    sessionMeta,
+    runOptions: liveRunOptions,
+    mode: sessionMode,
+    browserConfig,
+    browserDeps,
+    cwd: process.cwd(),
+    notifications,
+    waitPreference,
+    remoteHost,
+  });
+}
+
+async function startCliSession({
+  sessionMeta,
+  runOptions,
+  mode,
+  browserConfig,
+  browserDeps,
+  cwd,
+  notifications,
+  waitPreference,
+  remoteHost,
+}: {
+  sessionMeta: SessionMetadata;
+  runOptions: RunOracleOptions;
+  mode: SessionMode;
+  browserConfig?: BrowserSessionConfig;
+  browserDeps?: BrowserSessionRunnerDeps;
+  cwd: string;
+  notifications: NotificationSettings;
+  waitPreference: boolean;
+  remoteHost?: string;
+}): Promise<void> {
+  const engine = mode === "browser" ? "browser" : "api";
   const detachAllowed =
-    browserConfig && (remoteHost || activeModel.startsWith("gemini"))
-      ? false
-      : shouldDetachSession({
-          engine,
-          model: activeModel,
-          reasoningMode: resolvedOptions.reasoningMode,
-          waitPreference,
-          disableDetachEnv,
-        });
+    !(browserConfig && (remoteHost || runOptions.model.startsWith("gemini"))) &&
+    shouldDetachSession({
+      engine,
+      model: runOptions.model,
+      reasoningMode: runOptions.reasoningMode,
+      waitPreference,
+      disableDetachEnv: process.env.ORACLE_NO_DETACH === "1",
+    });
   let lifecycle = buildSessionLifecycle({
     engine,
     detached: false,
@@ -2537,7 +2408,7 @@ async function runRootCommand(options: CliOptions): Promise<void> {
     : await launchDetachedSession({
         sessionId: sessionMeta.id,
         cliEntrypoint: CLI_ENTRYPOINT,
-        env: buildDetachedPerfTraceEnv(process.env, perfTraceArgs.value, sessionMeta.id),
+        env: buildDetachedPerfTraceEnv(process.env, traceValue, sessionMeta.id),
         prepare: async (pid) => {
           lifecycle = buildSessionLifecycle({
             engine,
@@ -2575,88 +2446,33 @@ async function runRootCommand(options: CliOptions): Promise<void> {
     return;
   }
 
-  if (detached === false) {
-    await runInteractiveSession(
-      sessionWithLifecycle,
-      liveRunOptions,
-      sessionMode,
-      browserConfig,
-      false,
-      notifications,
-      userConfig,
-      true,
-      browserDeps,
-    );
-    return;
-  }
   if (detached) {
     console.log(chalk.blue(`Reattach via: oracle session ${sessionMeta.id}`));
     await attachToDetachedSession(sessionMeta.id, workerPid);
+    return;
   }
-}
 
-async function runInteractiveSession(
-  sessionMeta: SessionMetadata,
-  runOptions: RunOracleOptions,
-  mode: SessionMode,
-  browserConfig?: BrowserSessionConfig,
-  showReattachHint = true,
-  notifications?: NotificationSettings,
-  userConfig?: UserConfig,
-  suppressSummary = false,
-  browserDeps?: BrowserSessionRunnerDeps,
-  cwd: string = process.cwd(),
-): Promise<void> {
   const { logLine, writeChunk, stream } = sessionStore.createLogWriter(sessionMeta.id);
-  let headerAugmented = false;
-  const combinedLog = (message = ""): void => {
-    if (!headerAugmented && message.startsWith("oracle (")) {
-      headerAugmented = true;
-      if (showReattachHint) {
-        console.log(`${message}\n${chalk.blue(`Reattach via: oracle session ${sessionMeta.id}`)}`);
-      } else {
-        console.log(message);
-      }
-      logLine(message);
-      return;
-    }
+  const log = (message = ""): void => {
     console.log(message);
     logLine(message);
   };
-  const combinedWrite = (chunk: string): boolean => {
-    // runOracle handles stdout; keep this write hook for session logs only to avoid double-printing
-    writeChunk(chunk);
-    return true;
-  };
-  for (const line of formatSessionLifecycleBlock(sessionMeta)) {
-    console.log(line);
-    logLine(line);
-  }
   try {
+    for (const line of formatSessionLifecycleBlock(sessionWithLifecycle)) log(line);
     const { performSessionRun } = await import("../src/cli/sessionRunner.js");
     await performSessionRun({
-      sessionMeta,
+      sessionMeta: sessionWithLifecycle,
       runOptions,
       mode,
       browserConfig,
       cwd,
-      log: combinedLog,
-      write: combinedWrite,
+      log,
+      // runOracle writes to stdout, so only mirror chunks to the log.
+      write: writeChunk,
       version: VERSION,
-      notifications:
-        notifications ??
-        deriveNotificationSettingsFromMetadata(sessionMeta, process.env, userConfig?.notify),
+      notifications,
       browserDeps,
     });
-    const latest = await sessionStore.readSession(sessionMeta.id);
-    if (!suppressSummary) {
-      const { formatCompletionSummary } = await import("../src/cli/sessionDisplay.js");
-      const summary = latest ? formatCompletionSummary(latest, { includeSlug: true }) : null;
-      if (summary) {
-        console.log("\n" + chalk.green.bold(summary));
-        logLine(summary); // plain text in log, colored on stdout
-      }
-    }
   } finally {
     stream.end();
   }
@@ -2769,7 +2585,7 @@ async function restartSession(sessionId: string, options: RestartCommandOptions)
 
   enforceBrowserSearchFlag(runOptions, sessionMode, console.log);
 
-  let waitPreference = resolveRestartWaitPreference({
+  let waitPreference = resolveWaitPreference({
     waitFlag: options.wait,
     storedPreference: storedOptions.waitPreference,
     model: runOptions.model,
@@ -2843,85 +2659,17 @@ async function restartSession(sessionId: string, options: RestartCommandOptions)
     effectiveModelId: resolveEffectiveModelIdForRun(runOptions.model, runOptions.effectiveModelId),
   };
 
-  const disableDetachEnv = process.env.ORACLE_NO_DETACH === "1";
-  const detachAllowed =
-    browserConfig && (remoteHost || runOptions.model.startsWith("gemini"))
-      ? false
-      : shouldDetachSession({
-          engine,
-          model: runOptions.model,
-          reasoningMode: runOptions.reasoningMode,
-          waitPreference,
-          disableDetachEnv,
-        });
-  let lifecycle = buildSessionLifecycle({
-    engine,
-    detached: false,
-    workerPid: process.pid,
-    reattachCommand: `oracle session ${sessionMeta.id}`,
+  await startCliSession({
+    sessionMeta,
+    runOptions: liveRunOptions,
+    mode: sessionMode,
+    browserConfig,
+    browserDeps,
+    cwd,
+    notifications,
+    waitPreference,
+    remoteHost,
   });
-  const workerPid = !detachAllowed
-    ? undefined
-    : await launchDetachedSession({
-        sessionId: sessionMeta.id,
-        cliEntrypoint: CLI_ENTRYPOINT,
-        env: buildDetachedPerfTraceEnv(process.env, perfTraceArgs.value, sessionMeta.id),
-        prepare: async (pid) => {
-          lifecycle = buildSessionLifecycle({
-            engine,
-            detached: true,
-            workerPid: pid,
-            reattachCommand: `oracle session ${sessionMeta.id}`,
-          });
-          await sessionStore.updateSession(sessionMeta.id, { lifecycle });
-        },
-      }).catch((error) => {
-        const message = error instanceof Error ? error.message : String(error);
-        console.log(
-          chalk.yellow(`Unable to detach session runner (${message}). Running inline...`),
-        );
-        return undefined;
-      });
-  const detached = workerPid !== undefined;
-  if (!detached) {
-    await sessionStore.updateSession(sessionMeta.id, { lifecycle });
-  }
-  const sessionWithLifecycle: SessionMetadata = { ...sessionMeta, lifecycle };
-
-  if (!waitPreference) {
-    if (!detached) {
-      console.log(chalk.red("Unable to start in background; use --wait to run inline."));
-      process.exitCode = 1;
-      return;
-    }
-    for (const line of formatSessionLifecycleBlock(sessionWithLifecycle)) {
-      console.log(line);
-    }
-    console.log(
-      chalk.dim("Pro runs can take up to 60 minutes (usually 10-15). Add --wait to stay attached."),
-    );
-    return;
-  }
-
-  if (detached === false) {
-    await runInteractiveSession(
-      sessionWithLifecycle,
-      liveRunOptions,
-      sessionMode,
-      browserConfig,
-      false,
-      notifications,
-      userConfig,
-      true,
-      browserDeps,
-      cwd,
-    );
-    return;
-  }
-  if (detached) {
-    console.log(chalk.blue(`Reattach via: oracle session ${sessionMeta.id}`));
-    await attachToDetachedSession(sessionMeta.id, workerPid);
-  }
 }
 
 async function executeSession(sessionId: string) {
@@ -3109,23 +2857,7 @@ function printDebugOptionGroup(entries: Array<[string, string]>): void {
   });
 }
 
-function resolveWaitFlag({
-  waitFlag,
-  model,
-  engine,
-  reasoningMode,
-}: {
-  waitFlag?: boolean;
-  model: ModelName;
-  engine: EngineMode;
-  reasoningMode?: ReasoningMode;
-}): boolean {
-  if (waitFlag === true) return true;
-  if (waitFlag === false) return false;
-  return defaultWaitPreference(model, engine, reasoningMode);
-}
-
-function resolveRestartWaitPreference({
+function resolveWaitPreference({
   waitFlag,
   storedPreference,
   model,
@@ -3138,8 +2870,7 @@ function resolveRestartWaitPreference({
   engine: EngineMode;
   reasoningMode?: ReasoningMode;
 }): boolean {
-  if (waitFlag === true) return true;
-  if (waitFlag === false) return false;
+  if (typeof waitFlag === "boolean") return waitFlag;
   if (typeof storedPreference === "boolean") return storedPreference;
   return defaultWaitPreference(model, engine, reasoningMode);
 }
@@ -3158,16 +2889,13 @@ program.action(async function (this: Command) {
 });
 
 async function main(): Promise<void> {
-  // npx runs the default binary; let the MCP transport own the alias lifetime.
-  if (process.argv[2] === "oracle-mcp") {
-    const { startMcpServer } = await import("../src/mcp/server.js");
-    await startMcpServer();
-    return;
-  }
-  if (perfTraceArgs.error) {
-    console.error(`error: ${perfTraceArgs.error}`);
-    console.error("(use --help for usage)");
-    process.exitCode = 1;
+  // npx runs the default binary. Keep its alias out of Commander's subcommand
+  // dispatch, which also matches literal prompts after the -- delimiter.
+  if (userCliArgs[0] === "oracle-mcp") return runMcpCli(userCliArgs.slice(1));
+  const argv = prepareArguments(program, userCliArgs);
+  if (!argv) return;
+  if (userCliArgs.slice(0, delimiter < 0 ? undefined : delimiter).includes("--debug-help")) {
+    printDebugHelp(program.name());
     return;
   }
   const handleSigint = (): void => {
@@ -3180,10 +2908,7 @@ async function main(): Promise<void> {
   };
   process.once("SIGINT", handleSigint);
   try {
-    await program.parseAsync([
-      ...normalizedArgv.slice(0, 2),
-      ...scopeSessionPathOption(program, normalizedArgv.slice(2)),
-    ]);
+    await program.parseAsync(scopeRootArguments(program, argv), { from: "user" });
   } finally {
     process.off("SIGINT", handleSigint);
   }

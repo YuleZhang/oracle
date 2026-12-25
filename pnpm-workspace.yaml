@@ -1,16 +1,13 @@
 overrides:
-  devtools-protocol: 0.0.1746437
-  hono: 4.13.16
-  "@hono/node-server": 2.1.6
-  fast-uri: 4.2.3
+  devtools-protocol: 0.0.1779893
+  hono: 4.13.27
+  "@hono/node-server": 2.1.13
+  fast-uri: 4.2.4
   protobufjs: 8.8.1
-  vite: 8.3.4
+  vite: 8.4.4
 
 allowBuilds:
   "@google/genai": false
   esbuild: true
 
 minimumReleaseAge: 2880
-# Adopt the OSC progress replay fix without relaxing the cooldown for future releases.
-minimumReleaseAgeExclude:
-  - markdansi@0.3.7

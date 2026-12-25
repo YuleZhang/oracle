@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest";
 import type { ThinkingTimeLevel } from "../../src/oracle/types.js";
 import {
+  ThinkingEffortRollbackError,
   ThinkingTierUnavailableError,
   buildThinkingTimeExpressionForTest,
   ensureThinkingTime,
   ensureThinkingTimeIfAvailable,
   inferThinkingTargetModelKindForTest,
 } from "../../src/browser/actions/thinkingTime.js";
+import { withRetries } from "../../src/browser/utils.js";
 
 describe("browser thinking-time selection expression", () => {
   it("uses centralized menu selectors and normalized matching", () => {
@@ -41,21 +43,18 @@ describe("browser thinking-time selection expression", () => {
     expect(expression).toContain("return selectAndVerify(trailing");
   });
 
+  const readLevelTokens = (level: ThinkingTimeLevel) => {
+    const expression = buildThinkingTimeExpressionForTest(level);
+    const tokens = expression.match(/const LEVEL_TOKENS = (\{[\s\S]*?\});/)?.[1];
+    return JSON.parse(tokens ?? "{}") as Record<string, string[]>;
+  };
   it("maps ChatGPT's new Intelligence labels onto existing thinking levels", () => {
-    expect(buildThinkingTimeExpressionForTest("light")).toContain("light: ['light', 'instant'");
-    expect(buildThinkingTimeExpressionForTest("standard")).toContain(
-      "standard: ['standard', 'medium'",
-    );
-    expect(buildThinkingTimeExpressionForTest("extended")).toContain(
-      "extended: ['extended', 'high'",
-    );
-    expect(buildThinkingTimeExpressionForTest("extra-high")).toContain(
-      "'extra-high': ['extra high'",
-    );
-    expect(buildThinkingTimeExpressionForTest("heavy")).toContain("heavy: ['heavy'");
-    expect(buildThinkingTimeExpressionForTest("heavy")).not.toContain(
-      "heavy: ['heavy', 'extra high'",
-    );
+    expect(readLevelTokens("light").light).toContain("instant");
+    expect(readLevelTokens("standard").standard).toContain("medium");
+    expect(readLevelTokens("extended").extended).toContain("high");
+    expect(readLevelTokens("extra-high")["extra-high"]).toContain("extra high");
+    expect(readLevelTokens("heavy").heavy).toContain("heavy");
+    expect(readLevelTokens("heavy").heavy).not.toContain("extra high");
   });
 
   it("accepts standard selected-state markers when verifying effort", () => {
@@ -103,16 +102,11 @@ describe("browser thinking-time selection expression", () => {
       ],
       "extra-high": ["extra high", "sehr hoch", "非常に高い", "极高", "매우 높음"],
       heavy: ["heavy", "schwer", "重度", "加重"],
+      max: ["max"],
     };
     for (const [level, words] of Object.entries(levelWords)) {
-      const expression = buildThinkingTimeExpressionForTest(level as ThinkingTimeLevel);
-      const levelTokens = expression.match(/const LEVEL_TOKENS = \{([\s\S]*?)\};/)?.[1];
-      const tierWords = levelTokens?.match(
-        new RegExp(`(?:'${level}'|${level}): \\[([^\\]]*)\\]`),
-      )?.[1];
-      for (const word of words) {
-        expect(tierWords, `${level} should still list '${word}'`).toContain(`'${word}'`);
-      }
+      const tokens = readLevelTokens(level as ThinkingTimeLevel);
+      expect(tokens[level]).toEqual(expect.arrayContaining(words));
     }
   });
 
@@ -2860,11 +2854,7 @@ describe("unified Intelligence picker with Advanced -> Effort submenu", () => {
       if (selector.includes('[data-model-picker-view="simple"] [data-reasoning-slider="true"]')) {
         return this.attrs["data-reasoning-slider"] === "true";
       }
-      if (
-        selector.includes('[data-model-picker-view] [role="menuitemradio"][aria-checked="true"]')
-      ) {
-        return role === "menuitemradio" && this.attrs["aria-checked"] === "true";
-      }
+      if (selector.startsWith("[data-model-picker-view] ")) return false;
       if (selector === "[data-model-reasoning-effort-slider]") {
         return this.attrs["data-model-reasoning-effort-slider"] !== undefined;
       }
@@ -3101,7 +3091,9 @@ describe("unified Intelligence picker with Advanced -> Effort submenu", () => {
     maximum = 4,
   ) {
     const dom = buildDom(labels[currentIndex]!);
-    const announcement = new Node(`${labels[currentIndex]}, ${currentIndex + 1} of 5.`);
+    const announcement = new Node(
+      `${labels[currentIndex]}, ${currentIndex + 1} of ${maximum + 1}.`,
+    );
     const thumb = new Node("", {
       role: "slider",
       "aria-hidden": "true",
@@ -3127,7 +3119,7 @@ describe("unified Intelligence picker with Advanced -> Effort submenu", () => {
       keys.push(key);
       currentIndex = Math.max(0, Math.min(maximum, currentIndex + (key === "ArrowRight" ? 1 : -1)));
       thumb.setAttribute("aria-valuenow", String(currentIndex));
-      announcement.textContent = `${labels[currentIndex]}, ${currentIndex + 1} of 5.`;
+      announcement.textContent = `${labels[currentIndex]}, ${currentIndex + 1} of ${maximum + 1}.`;
       return true;
     };
     const simple = new Node(
@@ -3233,12 +3225,302 @@ describe("unified Intelligence picker with Advanced -> Effort submenu", () => {
     });
   });
 
+  function buildNestedPowerRowPicker(currentIndex: number) {
+    // ChatGPT now wraps the Power menuitem in the power-slider container, so the
+    // container is the row's ancestor instead of its descendant.
+    const dom = buildCurrentAstraPicker(currentIndex);
+    const simple = dom.menu.children[0]!;
+    dom.control.children.splice(0, dom.control.children.length, dom.thumb);
+    const wrapper = new Node("", { "data-model-picker-power-slider": "" }, [dom.control]);
+    simple.children.splice(0, simple.children.length, wrapper);
+    return dom;
+  }
+
+  function reportedPowerPicker(description: string) {
+    const dom = buildNestedPowerRowPicker(4);
+    dom.trigger.textContent = "Thinking effort";
+    dom.trigger.setAttribute("aria-label", "Select ChatGPT model");
+    const queryAll = dom.documentStub.querySelectorAll;
+    dom.documentStub.querySelectorAll = (selector) =>
+      selector.includes("Select ChatGPT model") ? [dom.trigger] : queryAll(selector);
+    dom.announcement.textContent = description;
+    const simple = dom.menu.children[0]!;
+    simple.children.unshift(new Node("6Pro", { role: "menuitem", "aria-label": "Select model" }));
+    dom.menu.children.splice(
+      1,
+      dom.menu.children.length - 1,
+      ...["Latest", "GPT-6.2", "GPT-6", "GPT-5.6"].map(
+        (label) =>
+          new Node(label, { role: "menuitemradio", "aria-checked": String(label === "Latest") }),
+      ),
+    );
+    return dom;
+  }
+
+  it("distinguishes the same six picker rows by their Power announcement (#649)", async () => {
+    const pro = reportedPowerPicker("Pro, 5 of 5.");
+    await expect(run(pro.documentStub, "pro", null)).resolves.toMatchObject({
+      status: "already-selected",
+      label: "Pro",
+    });
+    expect(pro.keys).toEqual([]);
+
+    const missing = reportedPowerPicker("");
+    const result = await run(missing.documentStub, "pro", null);
+    expect(result).toMatchObject({ status: "selection-unverified" });
+    expect(missing.keys).toEqual([]);
+    expect(result).toMatchObject({
+      diagnostic: {
+        menus: [
+          {
+            itemCount: 6,
+            items: [
+              { text: "6Pro" },
+              { ariaLabel: "Power", text: "" },
+              { text: "Latest", ariaChecked: "true" },
+              { text: "GPT-6.2", ariaChecked: "false" },
+              { text: "GPT-6", ariaChecked: "false" },
+              { text: "GPT-5.6", ariaChecked: "false" },
+            ],
+            sliders: [
+              {
+                ariaValueMin: "0",
+                ariaValueMax: "4",
+                ariaValueNow: "4",
+                controlVisible: true,
+                thumbVisible: false,
+                descriptions: [""],
+              },
+            ],
+          },
+        ],
+      },
+    });
+  });
+
+  it("reports conflicting slider evidence and bounds both description sources", async () => {
+    const dom = reportedPowerPicker("Pro, 5 of 5.");
+    dom.thumb.setAttribute("aria-valuenow", "3");
+    dom.thumb.setAttribute("aria-hidden", "false");
+    dom.thumb.setAttribute("aria-describedby", "note missing private excess");
+    const lookup = dom.documentStub.getElementById;
+    dom.documentStub.getElementById = (id) => {
+      if (id === "note") return new Node("Pro, person@example.com");
+      if (id === "private") return new Node("private conversation " + "x".repeat(300));
+      return lookup(id);
+    };
+    const result = await run(dom.documentStub, "pro", null);
+    expect(result).toMatchObject({
+      status: "selection-unverified",
+      diagnostic: {
+        menus: [
+          {
+            sliders: [
+              {
+                thumbVisible: true,
+                thumbPresent: true,
+                ariaValueNow: "3",
+                descriptions: ["Pro, 5 of 5."],
+                thumbDescriptions: ["Pro [redacted]", null, "[redacted]"],
+              },
+            ],
+          },
+        ],
+      },
+    });
+    expect(JSON.stringify(result)).not.toMatch(
+      /example\.com|private conversation|xxxx|slider-announcement/,
+    );
+    expect(dom.keys).toEqual([]);
+  });
+
+  it("captures a sibling thumb and distinguishes inherited and CSS hiding", async () => {
+    const dom = reportedPowerPicker("");
+    const container = dom.menu.children[0]!.children[1]!;
+    dom.control.children.pop();
+    container.children.push(dom.thumb);
+    dom.thumb.setAttribute("aria-hidden", "false");
+    dom.control.closest = (selector) =>
+      selector.includes("data-model-picker-power-slider") ? container : null;
+    dom.thumb.closest = (selector) => (selector.includes("aria-hidden") ? container : null);
+    Object.assign(dom.control, { checkVisibility: () => false });
+    expect(await run(dom.documentStub, "pro", null)).toMatchObject({
+      status: "selection-unverified",
+      diagnostic: {
+        menus: [
+          {
+            sliders: [
+              {
+                controlVisible: false,
+                thumbPresent: true,
+                thumbVisible: false,
+                ariaValueNow: "4",
+              },
+            ],
+          },
+        ],
+      },
+    });
+  });
+
+  it("keeps the thumb evidence while the keyboard owner is missing", async () => {
+    const dom = reportedPowerPicker("");
+    const container = dom.menu.children[0]!.children[1]!;
+    container.children.splice(0, 1, dom.thumb);
+    expect(await run(dom.documentStub, "pro", null)).toMatchObject({
+      status: "menu-not-found",
+      diagnostic: {
+        menus: [
+          {
+            sliders: [
+              {
+                controlPresent: false,
+                controlVisible: false,
+                thumbPresent: true,
+                ariaValueNow: "4",
+              },
+            ],
+          },
+        ],
+      },
+    });
+  });
+
+  it("records missing and hidden controls without trusting numeric position", async () => {
+    const dom = reportedPowerPicker("Pro, 5 of 5.");
+    dom.control.setAttribute("aria-hidden", "true");
+    dom.thumb.setAttribute("aria-valuemax", "unexpected private text");
+    const hidden = await run(dom.documentStub, "pro", null);
+    expect(hidden).toMatchObject({
+      status: "selection-unverified",
+      diagnostic: {
+        menus: [
+          {
+            sliders: [
+              {
+                controlVisible: false,
+                thumbPresent: true,
+                ariaValueMax: "[invalid]",
+              },
+            ],
+          },
+        ],
+      },
+    });
+    expect(JSON.stringify(hidden)).not.toContain("unexpected private text");
+    dom.control.children.splice(0);
+    expect(await run(dom.documentStub, "pro", null)).toMatchObject({
+      status: "selection-unverified",
+      diagnostic: {
+        menus: [
+          {
+            sliders: [
+              {
+                thumbPresent: false,
+                thumbVisible: false,
+                ariaValueNow: null,
+              },
+            ],
+          },
+        ],
+      },
+    });
+    expect(dom.keys).toEqual([]);
+  });
+
+  it("finds the Power row nested inside the power-slider container", async () => {
+    const pro = buildNestedPowerRowPicker(4);
+    await expect(run(pro.documentStub, "pro", "GPT-6")).resolves.toEqual({
+      status: "already-selected",
+      label: "Pro",
+    });
+    expect(pro.keys).toHaveLength(0);
+
+    const medium = buildNestedPowerRowPicker(1);
+    await expect(run(medium.documentStub, "pro", "GPT-6")).resolves.toEqual({
+      status: "switched",
+      label: "Pro",
+    });
+    expect(medium.thumb.getAttribute("aria-valuenow")).toBe("4");
+    expect(medium.keys).toContain("ArrowRight");
+  });
+
+  it.each([true, false])(
+    "verifies GPT-6 after crossing intermediate slider slots (returns to target: %s)",
+    async (returnsToTarget) => {
+      const dom = buildCurrentAstraPicker(0);
+      const labels = ["Instant", "Medium", "High", "Medium", "High", "Pro"];
+      dom.thumb.setAttribute("aria-valuemax", "5");
+      dom.announcement.textContent = "Instant, 1 of 6.";
+      let index = 0;
+      dom.control.dispatchEvent = (event) => {
+        if ((event as { key?: string }).key === "ArrowRight") {
+          index++;
+          dom.thumb.setAttribute("aria-valuenow", String(index));
+          dom.announcement.textContent = labels[index] + ", " + (index + 1) + " of 6.";
+          dom.menu.children[1]!.textContent =
+            index >= 3 && returnsToTarget ? "GPT-6" : "GPT-5.6 Sol";
+        }
+        return true;
+      };
+      expect(await run(dom.documentStub, "pro", "GPT-6")).toMatchObject(
+        returnsToTarget
+          ? { status: "switched", label: "Pro" }
+          : { status: "selection-unverified", modelUnverified: true },
+      );
+      expect(index).toBe(5);
+    },
+  );
+
   it("verifies Extra High already selected on the four-tier slider", async () => {
     const dom = buildDirectSlider(3, undefined, 3);
     dom.announcement.textContent = "Extra High, 4 of 4";
     await expect(run(dom.documentStub, "extra-high", "GPT-6")).resolves.toEqual({
       status: "already-selected",
       label: "Extra High",
+    });
+    expect(dom.keys).toEqual([]);
+  });
+
+  it("refuses a changed model at the legacy slider destination", async () => {
+    const dom = buildDirectSlider(3);
+    const checked = new Node("GPT-6", { role: "menuitemradio", "aria-checked": "true" });
+    dom.simple.children.push(checked);
+    const dispatch = dom.control.dispatchEvent;
+    dom.control.dispatchEvent = (event) => {
+      checked.textContent = "GPT-5.6 Sol";
+      return dispatch(event);
+    };
+    expect(await run(dom.documentStub, "pro", "GPT-6")).toMatchObject({
+      status: "selection-unverified",
+      modelUnverified: true,
+    });
+    expect(dom.keys).toEqual(["ArrowRight"]);
+  });
+  it("refuses a changed named model after moving the slider", async () => {
+    const dom = buildCurrentAstraPicker(3, "GPT-6.2 Astra", "GPT-6.2 Astra");
+    const all = dom.documentStub.querySelectorAll;
+    dom.documentStub.querySelectorAll = (selector) =>
+      selector.includes('form button[data-codex-intelligence-trigger="true"]')
+        ? [dom.trigger]
+        : all(selector);
+    const dispatch = dom.control.dispatchEvent;
+    dom.control.dispatchEvent = (event) => {
+      dom.menu.children[1]!.textContent = "GPT-6.2 Sol";
+      return dispatch(event);
+    };
+    expect(await run(dom.documentStub, "pro", "GPT-6.2 Astra")).toMatchObject({
+      status: "selection-unverified",
+      modelUnverified: true,
+    });
+  });
+  it("refuses a conflicting version on the legacy composer pill", async () => {
+    const dom = buildDirectSlider(4);
+    dom.pill.textContent = "5.6 Pro";
+    dom.pill.setAttribute("data-codex-intelligence-trigger", "true");
+    expect(await run(dom.documentStub, "pro", "GPT-6")).toMatchObject({
+      status: "selection-unverified",
+      modelUnverified: true,
     });
     expect(dom.keys).toEqual([]);
   });
@@ -3403,10 +3685,172 @@ describe("unified Intelligence picker with Advanced -> Effort submenu", () => {
     expect(dom.keys).toEqual([]);
   });
 
+  const FOUR_TIER_PRO = ["Instant", "Medium", "High", "Pro"];
+  const FOUR_TIER_EXTRA_HIGH = ["Instant", "Medium", "High", "Extra High"];
+  const SIX_TIER_DEFAULT = ["Instant", "Medium", "High", "Medium", "High", "Pro"];
+  it("refuses to move a six-stop slider without version evidence", async () => {
+    const dom = useSemanticSlider(buildDirectSlider(0, SIX_TIER_DEFAULT, 5));
+    expect(await run(dom.documentStub, "pro", "GPT-6")).toMatchObject({
+      status: "selection-unverified",
+      modelUnverified: true,
+    });
+    expect(dom.keys).toEqual([]);
+  });
+  const SLIDER_LABELS = {
+    "4-tier Pro": FOUR_TIER_PRO,
+    "4-tier Extra High": FOUR_TIER_EXTRA_HIGH,
+    "6-tier Default": SIX_TIER_DEFAULT,
+    "6-tier Light": ["Instant", "Medium", "High", "Light", "Medium", "Pro"],
+  };
+  const RIGHT = "ArrowRight";
+  const LEFT = "ArrowLeft";
+  type SliderCase = [
+    layout: keyof typeof SLIDER_LABELS,
+    index: number,
+    level: string,
+    model: string | null,
+    status: string,
+    label: string,
+    keys: string[],
+    finalIndex: number,
+  ];
+
+  it.each<SliderCase>([
+    ["4-tier Pro", 3, "pro", "GPT-5.6", "already-selected", "Pro", [], 3],
+    ["4-tier Pro", 1, "pro", "GPT-5.6", "switched", "Pro", [RIGHT, RIGHT], 3],
+    ["4-tier Pro", 3, "extra-high", "GPT-5.6", "option-disabled", "Extra High", [], 3],
+    ["4-tier Pro", 2, "extra-high", "GPT-5.6", "option-disabled", "Extra High", [RIGHT, LEFT], 2],
+    [
+      "4-tier Extra High",
+      1,
+      "pro",
+      "GPT-5.6",
+      "option-disabled",
+      "Pro",
+      [RIGHT, RIGHT, LEFT, LEFT],
+      1,
+    ],
+    ["6-tier Light", 2, "pro", null, "switched", "Pro", Array(3).fill(RIGHT), 5],
+    ["6-tier Light", 0, "pro", null, "switched", "Pro", Array(5).fill(RIGHT), 5],
+    ["6-tier Light", 3, "standard", null, "switched", "Medium", [RIGHT], 4],
+    ["6-tier Light", 4, "light", null, "switched", "Light", [LEFT], 3],
+    ["6-tier Light", 5, "standard", null, "switched", "Medium", [LEFT], 4],
+    ["6-tier Light", 4, "extended", null, "option-disabled", "Extended", [], 4],
+    ["6-tier Light", 1, "standard", "latest", "switched", "Medium", [RIGHT, RIGHT, RIGHT], 4],
+    ["6-tier Light", 2, "pro", "gpt-5.6-sol", "option-disabled", "Pro", [], 2],
+    ["6-tier Default", 5, "pro", null, "already-selected", "Pro", [], 5],
+    ["6-tier Default", 0, "pro", null, "switched", "Pro", Array(5).fill(RIGHT), 5],
+    ["6-tier Default", 1, "pro", null, "switched", "Pro", Array(4).fill(RIGHT), 5],
+    ["6-tier Default", 4, "pro", null, "switched", "Pro", [RIGHT], 5],
+    ["6-tier Default", 1, "standard", null, "already-selected", "Medium", [], 1],
+    ["6-tier Default", 1, "extended", null, "switched", "High", [RIGHT], 2],
+    ["6-tier Default", 4, "standard", null, "switched", "Medium", [LEFT], 3],
+    ["6-tier Default", 0, "extended", null, "selection-unverified", "", [], 0],
+    ["6-tier Default", 0, "standard", null, "selection-unverified", "", [], 0],
+    ["6-tier Default", 5, "pro", "latest", "already-selected", "Pro", [], 5],
+    ["6-tier Default", 0, "pro", "latest", "switched", "Pro", Array(5).fill(RIGHT), 5],
+    ["6-tier Default", 4, "pro", "latest", "switched", "Pro", [RIGHT], 5],
+    ["6-tier Default", 0, "extended", "latest", "switched", "High", Array(4).fill(RIGHT), 4],
+    ["6-tier Default", 1, "standard", "latest", "switched", "Medium", [RIGHT, RIGHT], 3],
+    ["6-tier Default", 0, "extended", "gpt-5.6-sol", "switched", "High", [RIGHT, RIGHT], 2],
+    ["6-tier Default", 1, "standard", "gpt-5.6-sol", "already-selected", "Medium", [], 1],
+    ["6-tier Default", 0, "pro", "gpt-5.6-sol", "option-disabled", "Pro", [], 0],
+  ])(
+    "%s slider from %i selects %s for %s: %s %s",
+    async (layout, index, level, model, status, label, keys, finalIndex) => {
+      const labels = SLIDER_LABELS[layout];
+      const dom = useSemanticSlider(buildDirectSlider(index, labels, labels.length - 1));
+      if (model === "latest") dom.pill.textContent = "6 " + labels[index];
+      const result = await run(dom.documentStub, level, model);
+      expect(result).toMatchObject(label ? { status, label } : { status });
+      if (status === "option-disabled" && layout === "4-tier Extra High") {
+        expect(result).toMatchObject({ notice: expect.stringContaining("four-tier") });
+      }
+      expect(dom.keys).toEqual(keys);
+      expect(dom.thumb.getAttribute("aria-valuenow")).toBe(String(finalIndex));
+    },
+  );
+
+  it("fails closed across browser retries when a non-Pro probe cannot leave Pro", async () => {
+    const dom = buildDirectSlider(2, FOUR_TIER_PRO, 3);
+    const move = dom.control.dispatchEvent;
+    dom.control.dispatchEvent = (event: unknown) =>
+      (event as { key?: string }).key === LEFT ? true : move(event);
+    let attempts = 0;
+    const runtime = {
+      evaluate: async () => {
+        attempts += 1;
+        return { result: { value: await run(dom.documentStub, "extra-high", "GPT-5.6") } };
+      },
+    };
+    await expect(
+      withRetries(
+        () => ensureThinkingTime(runtime as never, "extra-high", (() => {}) as never, "GPT-5.6"),
+        { retries: 2, delayMs: 0 },
+      ),
+    ).rejects.toThrow(ThinkingEffortRollbackError);
+    expect(attempts).toBe(1);
+    expect(dom.thumb.getAttribute("aria-valuenow")).toBe("3");
+  });
+
+  it("does not report stuckOnPro when rollback leaves Pro before stalling", async () => {
+    const dom = buildDirectSlider(0, FOUR_TIER_PRO, 3);
+    const move = dom.control.dispatchEvent;
+    let lefts = 0;
+    dom.control.dispatchEvent = (event: unknown) => {
+      if ((event as { key?: string }).key === LEFT && ++lefts > 1) return true;
+      return move(event);
+    };
+    const runtime = {
+      evaluate: async () => ({
+        result: { value: await run(dom.documentStub, "extra-high", "GPT-5.6") },
+      }),
+    };
+    await expect(
+      ensureThinkingTime(runtime as never, "extra-high", (() => {}) as never, "GPT-5.6"),
+    ).resolves.toMatchObject({ status: "unverified", verified: false });
+    expect(dom.thumb.getAttribute("aria-valuenow")).toBe("2");
+  });
+
+  it.each([
+    ["English", {}],
+    [
+      "ja-JP",
+      {
+        "aria-label": "ChatGPT モデルを選択",
+        "data-composer-navigation-target": "reasoning",
+      },
+    ],
+  ])("finds the %s model trigger inside a plain composer form", async (_locale, attributes) => {
+    const dom = useSemanticSlider(buildDirectSlider(1, SIX_TIER_DEFAULT, 5));
+    for (const [name, value] of Object.entries(attributes)) dom.pill.setAttribute(name, value);
+    dom.pill.setAttribute("class", "");
+    dom.pill.textContent = "Default";
+    const form = new Node("", {});
+    dom.pill.closest = (selector: string) => (selector === "form" ? form : null);
+    const querySelectorAll = dom.documentStub.querySelectorAll;
+    dom.documentStub.querySelectorAll = (selector: string) => {
+      const plainFormTrigger = /^form button\[([\w-]+)="([^"]+)"\]$/.exec(selector);
+      if (plainFormTrigger) {
+        return dom.pill.getAttribute(plainFormTrigger[1]!) === plainFormTrigger[2]
+          ? [dom.pill]
+          : [];
+      }
+      if (selector.startsWith("form") || selector.includes("__composer-pill")) return [];
+      return querySelectorAll(selector);
+    };
+    await expect(run(dom.documentStub, "pro", null)).resolves.toEqual({
+      status: "switched",
+      label: "Pro",
+    });
+    expect(dom.keys).toEqual(Array(4).fill(RIGHT));
+  });
+
   it.each([
     ["0", "3", "4", "Pro, 5 of 5"],
-    ["0", "3", "3", "Pro, 4 of 4"],
+    ["0", "3", "2", "Pro, 4 of 4"],
     ["0", "3", "2", "Extra High, 4 of 4"],
+    ["0", "5", "3", "Extra High, 4 of 6"],
     ["1", "3", "3", "Extra High, 4 of 4"],
     ["0", "03", "3", "Extra High, 4 of 4"],
   ])(
@@ -3902,7 +4346,7 @@ describe("unified Intelligence picker with Advanced -> Effort submenu", () => {
       };
       await expect(
         ensureThinkingTime(runtime as never, "pro", (() => {}) as never, "gpt-5.6-sol"),
-      ).rejects.toThrow(/refusing to submit without confirmed Pro\.$/);
+      ).rejects.toThrow(/refusing to submit without confirmed Pro\./);
     }
   });
 
@@ -4233,7 +4677,7 @@ describe("unified Intelligence picker with Advanced -> Effort submenu", () => {
       name: "ThinkingTierUnavailableError",
       category: "browser-automation",
       message:
-        "Thinking time: Pro is unavailable on this account (Limit reached. Try again after Aug 16, 2026.); refusing to submit without confirmed Pro.",
+        "Thinking time: Pro is unavailable on this account (Limit reached. Try again after Aug 16, 2026.); refusing to submit without confirmed Pro. Choose an available --model or --browser-thinking-time, or use --browser-model-strategy current to keep the browser selection.",
       requestedLevel: "pro",
       requestedLabel: "Pro",
       optionLabel: "Pro",
@@ -4408,4 +4852,13 @@ describe("thinking-effort selection evidence", () => {
       strictFailClosed: false,
     });
   });
+});
+
+it("requires confirmed evidence for the public Max tier", async () => {
+  const Runtime = {
+    evaluate: async () => ({ result: { value: { status: "option-not-found" } } }),
+  } as never;
+  await expect(ensureThinkingTime(Runtime, "max", () => {}, "GPT-6.2 Astra")).rejects.toThrow(
+    "refusing to submit without confirmed Max",
+  );
 });

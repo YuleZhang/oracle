@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 // Built CLI + real Chrome proof against a synthetic ChatGPT-shaped page.
 import assert from "node:assert/strict";
-import http from "node:http";
 import net from "node:net";
 import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
@@ -22,6 +21,8 @@ const option = (name) => {
 const baseline = option("--baseline-cli");
 const captures = option("--captures");
 const fourTier = process.argv.includes("--four-tier");
+const proLayout = option("--pro-layout");
+assert.ok(!proLayout || ["four", "six"].includes(proLayout), "Expected --pro-layout four|six");
 // Snap Chromium can access home-backed files, unlike the host's private /tmp.
 const root = await fs.mkdtemp(path.join(os.homedir(), "oracle-effort-proof-"));
 const chromePath = [
@@ -43,12 +44,12 @@ const page = (
 <h1>Oracle effort readiness fixture</h1><p>Synthetic controls; no provider account or generated model answer.</p>
 <button data-testid="profile-button">Synthetic profile</button><button data-testid="model-switcher-dropdown-button">GPT-5.6 Sol</button>
 <main><div id="turns"></div><form><textarea id="prompt-textarea" name="prompt-textarea" placeholder="Ask anything"></textarea>
-<button id="pill" type="button" class="__composer-pill" aria-haspopup="menu" aria-controls="menu" aria-expanded="false">${mode === "already" ? "Pro" : "Extra High"}</button>
+<button id="pill" type="button" class="__composer-pill" data-composer-navigation-target="reasoning" aria-haspopup="menu" aria-controls="menu" aria-expanded="false">${mode === "pro-layout" ? "Medium" : mode === "already" ? "Pro" : "Extra High"}</button>
 <button type="button" data-testid="send-button">Send</button></form></main>
 <div id="menu" role="menu" style="display:none"><div data-testid="composer-intelligence-picker-content" role="group"><div data-model-selection-view="true"><div id="simple" data-testid="composer-model-picker-slider-simple-view" data-active="true"></div></div></div></div>
 <script>
-const mode=${JSON.stringify(mode).replace(/</g, "\\u003c")}, labels=${JSON.stringify(fourTier ? ["Instant", "Medium", "High", "Extra High"] : ["Instant", "Medium", "High", "Extra High", "Pro"])};
-let index=${mode === "four-move" ? 1 : mode === "already" ? 4 : 3}, opened=false; const state={mode,keys:[],sends:0,ready:false,tier:labels[index]};
+const mode=${JSON.stringify(mode).replace(/</g, "\\u003c")}, labels=${JSON.stringify(proLayout === "four" ? ["Instant", "Medium", "High", "Pro"] : proLayout === "six" ? ["Instant", "Medium", "High", "Medium", "High", "Pro"] : fourTier ? ["Instant", "Medium", "High", "Extra High"] : ["Instant", "Medium", "High", "Extra High", "Pro"])};
+let index=${mode === "four-move" || mode === "pro-layout" ? 1 : mode === "already" ? 4 : 3}, opened=false; const state={mode,keys:[],sends:0,ready:false,tier:labels[index]};
 const report=()=>fetch('/events/'+mode,{method:'POST',body:JSON.stringify(state)});
 const close=()=>{document.querySelector('#menu').style.display='none';document.querySelector('#pill').setAttribute('aria-expanded','false');};
 const mount=()=>{
@@ -88,29 +89,30 @@ document.querySelector('[data-testid=send-button]').onclick=send;
 document.querySelector('form').onsubmit=event=>{event.preventDefault();send();};
 document.querySelector('#prompt-textarea').addEventListener('keydown',event=>{if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();send();}});
 </script>`;
-const server = http.createServer(async (req, res) => {
-  if (req.url.startsWith("/events/")) {
-    let body = "";
-    for await (const c of req) body += c;
-    const update = JSON.parse(body);
-    observations.set(req.url.slice(8), update);
+const fixtureOrigin = "https://chatgpt.com";
+function isFixturePage(target) {
+  return (
+    target.type === "page" &&
+    (target.url.startsWith(fixtureOrigin + "/?mode=") ||
+      target.url.startsWith(fixtureOrigin + "/c/fixture-"))
+  );
+}
+function fixtureResponse(request) {
+  const url = new URL(request.url);
+  if (url.pathname.startsWith("/events/")) {
+    const update = JSON.parse(request.postData);
+    observations.set(url.pathname.slice(8), update);
     if (captures && update.sends === 1) {
       submissionCapture = captureSelectedTier(activeRun);
       submissionCapture.catch(() => {});
     }
-    res.end("ok");
-    return;
+    return { mime: "text/plain", body: "ok" };
   }
-  if (req.url.startsWith("/api/auth/session")) {
-    res.setHeader("content-type", "application/json");
-    res.end(JSON.stringify({ user: { name: "Synthetic fixture" } }));
-    return;
+  if (url.pathname === "/api/auth/session") {
+    return { mime: "application/json", body: JSON.stringify({ user: { name: "Synthetic" } }) };
   }
-  const mode = new URL(req.url, "http://localhost").searchParams.get("mode") ?? "mounted";
-  res.setHeader("content-type", "text/html");
-  res.end(page(mode));
-});
-await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return { mime: "text/html", body: page(url.searchParams.get("mode") ?? "mounted") };
+}
 const chrome = new Launcher({
   chromePath,
   userDataDir: path.join(root, "chrome"),
@@ -120,14 +122,13 @@ const chrome = new Launcher({
     "--no-first-run",
     "--no-default-browser-check",
     "--disable-extensions",
+    "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1",
     "--no-sandbox",
     "--disable-dev-shm-usage",
   ],
 });
 async function captureSelectedTier(name) {
-  const target = (await CDP.List({ port: chrome.port })).find(
-    (t) => t.type === "page" && t.url.includes(`127.0.0.1:${server.address().port}`),
-  );
+  const target = (await CDP.List({ port: chrome.port })).find(isFixturePage);
   assert.ok(target, "Expected the submitted fixture target");
   const client = await CDP({ port: chrome.port, target: target.id });
   try {
@@ -148,9 +149,7 @@ let serviceDone;
 let servicePort;
 let interceptor;
 let interceptorError;
-async function startBridge() {
-  await writeChromePid(path.join(root, "chrome"), chrome.pid);
-  await writeDevToolsActivePort(path.join(root, "chrome"), chrome.port);
+async function installFixture() {
   const version = await fetch(`http://127.0.0.1:${chrome.port}/json/version`).then((r) => r.json());
   interceptor = await CDP({ target: version.webSocketDebuggerUrl });
   interceptor.on("Target.attachedToTarget", ({ sessionId, targetInfo }) => {
@@ -158,7 +157,7 @@ async function startBridge() {
     void (async () => {
       await interceptor.send(
         "Fetch.enable",
-        { patterns: [{ urlPattern: "https://chatgpt.com/*", requestStage: "Request" }] },
+        { patterns: [{ urlPattern: fixtureOrigin + "/*", requestStage: "Request" }] },
         sessionId,
       );
       await interceptor.send("Runtime.runIfWaitingForDebugger", {}, sessionId);
@@ -167,19 +166,15 @@ async function startBridge() {
     });
   });
   interceptor.on("Fetch.requestPaused", (event, sessionId) => {
-    const auth = new URL(event.request.url).pathname === "/api/auth/session";
+    const response = fixtureResponse(event.request);
     void interceptor
       .send(
         "Fetch.fulfillRequest",
         {
           requestId: event.requestId,
           responseCode: 200,
-          responseHeaders: [
-            { name: "Content-Type", value: auth ? "application/json" : "text/html" },
-          ],
-          body: Buffer.from(
-            auth ? JSON.stringify({ user: { name: "Synthetic" } }) : page("mounted"),
-          ).toString("base64"),
+          responseHeaders: [{ name: "Content-Type", value: response.mime }],
+          body: Buffer.from(response.body).toString("base64"),
         },
         sessionId,
       )
@@ -193,6 +188,10 @@ async function startBridge() {
     flatten: true,
     filter: [{ type: "page", exclude: false }, { exclude: true }],
   });
+}
+async function startBridge() {
+  await writeChromePid(path.join(root, "chrome"), chrome.pid);
+  await writeDevToolsActivePort(path.join(root, "chrome"), chrome.port);
   const reservation = net.createServer();
   await new Promise((resolve) => reservation.listen(0, "127.0.0.1", resolve));
   servicePort = reservation.address().port;
@@ -247,58 +246,73 @@ async function startBridge() {
 try {
   await fs.mkdir(path.join(root, "chrome"));
   await chrome.launch();
-  for (const run of fourTier
+  await installFixture();
+  for (const run of proLayout
     ? [
         ...(baseline
-          ? [
-              {
-                name: "baseline-four",
-                mode: "four-already",
-                cli: baseline,
-                level: "extra-high",
-                success: true,
-                baseline: true,
-              },
-            ]
+          ? [{ name: "baseline-pro-layout", mode: "pro-layout", cli: baseline, success: false }]
           : []),
-        ...["four-already", "four-move", "four-pro"].map((mode) => ({
-          name: "candidate-" + mode,
-          mode,
-          level: mode === "four-pro" ? "pro" : "extra-high",
+        {
+          name: "candidate-pro-layout",
+          mode: "pro-layout",
           cli: path.join(repo, "dist/bin/oracle-cli.js"),
-          success: mode !== "four-pro",
-        })),
+          success: true,
+        },
       ]
-    : [
-        ...(baseline ? [{ name: "baseline", mode: "mounted", cli: baseline, success: false }] : []),
-        ...["mounted", "geometry", "never"].map((mode) => ({
-          name: "candidate-" + mode,
-          mode,
-          cli: path.join(repo, "dist/bin/oracle-cli.js"),
-          success: mode !== "never",
-        })),
-        {
-          name: "candidate-already",
-          mode: "already",
-          strategy: "select",
-          cli: path.join(repo, "dist/bin/oracle-cli.js"),
-          success: true,
-        },
-        {
-          name: "candidate-unverified",
-          mode: "never",
-          level: "standard",
-          cli: path.join(repo, "dist/bin/oracle-cli.js"),
-          success: true,
-        },
-        {
-          name: "candidate-bridge",
-          mode: "mounted",
-          bridge: true,
-          cli: path.join(repo, "dist/bin/oracle-cli.js"),
-          success: true,
-        },
-      ]) {
+    : fourTier
+      ? [
+          ...(baseline
+            ? [
+                {
+                  name: "baseline-four",
+                  mode: "four-already",
+                  cli: baseline,
+                  level: "extra-high",
+                  success: true,
+                  baseline: true,
+                },
+              ]
+            : []),
+          ...["four-already", "four-move", "four-pro"].map((mode) => ({
+            name: "candidate-" + mode,
+            mode,
+            level: mode === "four-pro" ? "pro" : "extra-high",
+            cli: path.join(repo, "dist/bin/oracle-cli.js"),
+            success: mode !== "four-pro",
+          })),
+        ]
+      : [
+          ...(baseline
+            ? [{ name: "baseline", mode: "mounted", cli: baseline, success: false }]
+            : []),
+          ...["mounted", "geometry", "never"].map((mode) => ({
+            name: "candidate-" + mode,
+            mode,
+            cli: path.join(repo, "dist/bin/oracle-cli.js"),
+            success: mode !== "never",
+          })),
+          {
+            name: "candidate-already",
+            mode: "already",
+            strategy: "select",
+            cli: path.join(repo, "dist/bin/oracle-cli.js"),
+            success: true,
+          },
+          {
+            name: "candidate-unverified",
+            mode: "never",
+            level: "standard",
+            cli: path.join(repo, "dist/bin/oracle-cli.js"),
+            success: true,
+          },
+          {
+            name: "candidate-bridge",
+            mode: "mounted",
+            bridge: true,
+            cli: path.join(repo, "dist/bin/oracle-cli.js"),
+            success: true,
+          },
+        ]) {
     if (run.bridge) await startBridge();
     activeRun = run.name;
     submissionCapture = Promise.resolve();
@@ -320,7 +334,7 @@ try {
         : ["--remote-chrome", `127.0.0.1:${chrome.port}`]),
       "--browser-keep-browser",
       "--chatgpt-url",
-      `http://127.0.0.1:${server.address().port}/?mode=${run.mode}`,
+      `${fixtureOrigin}/?mode=${run.mode}`,
       "--browser-timeout",
       "30s",
       "--browser-input-timeout",
@@ -363,9 +377,7 @@ try {
       await fs.writeFile(path.join(captures, run.name + ".log"), result.output);
     }
     if (captures) {
-      const target = (await CDP.List({ port: chrome.port })).find(
-        (t) => t.type === "page" && t.url.includes(`127.0.0.1:${server.address().port}`),
-      );
+      const target = (await CDP.List({ port: chrome.port })).find(isFixturePage);
       if (target) {
         const client = await CDP({ port: chrome.port, target: target.id });
         const diagnostic = await client.Runtime.evaluate({
@@ -396,13 +408,17 @@ try {
     assert.equal(state.sends, run.success ? 1 : 0, JSON.stringify(state));
     assert.deepEqual(
       state.keys.map((k) => k.key),
-      fourTier
-        ? run.mode === "four-move"
-          ? ["ArrowRight", "ArrowRight"]
+      proLayout
+        ? run.success
+          ? Array(proLayout === "four" ? 2 : 4).fill("ArrowRight")
           : []
-        : run.success && run.mode !== "already" && !run.level
-          ? ["ArrowRight"]
-          : [],
+        : fourTier
+          ? run.mode === "four-move"
+            ? ["ArrowRight", "ArrowRight"]
+            : []
+          : run.success && run.mode !== "already" && !run.level
+            ? ["ArrowRight"]
+            : [],
       JSON.stringify(state),
     );
     assert.ok(state.keys.every((k) => k.ready));
@@ -412,9 +428,11 @@ try {
     } else
       assert.match(
         result.output,
-        fourTier
+        proLayout === "four"
           ? /Pro is unavailable[^\n]*four-tier[^\n]*refusing to submit/
-          : /selection unverified[^\n]*refusing to submit without confirmed Pro/,
+          : fourTier
+            ? /Pro is unavailable[^\n]*four-tier[^\n]*refusing to submit/
+            : /selection unverified[^\n]*refusing to submit without confirmed Pro/,
       );
     const sessions = await fs.readdir(path.join(home, "sessions"));
     assert.equal(sessions.length, 1);
@@ -462,8 +480,7 @@ try {
       evidence: meta.browser?.thinkingSelection,
     });
     for (const target of await CDP.List({ port: chrome.port })) {
-      if (target.type === "page" && target.url.includes(`127.0.0.1:${server.address().port}`))
-        await CDP.Close({ port: chrome.port, id: target.id });
+      if (isFixturePage(target)) await CDP.Close({ port: chrome.port, id: target.id });
     }
   }
   console.log(JSON.stringify({ provider: "synthetic renderer", results }, null, 2));
@@ -476,7 +493,5 @@ try {
   }
   await interceptor?.close().catch(() => {});
   await Promise.resolve(chrome.kill());
-  server.closeAllConnections();
-  await new Promise((resolve) => server.close(resolve));
   await fs.rm(root, { recursive: true, force: true });
 }

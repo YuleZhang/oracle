@@ -1,8 +1,9 @@
 import chalk from "chalk";
 import kleur from "kleur";
-import { MODEL_CONFIGS } from "../oracle.js";
+import { getBundledModelConfig } from "../oracle/config.js";
+import { applyModelOverride } from "../oracle/modelResolver.js";
 import type { SessionMetadata } from "../sessionStore.js";
-import { estimateUsdCost } from "tokentally";
+import { estimateModelCost } from "../oracle/pricing.js";
 import { formatSessionExecutionLabel } from "./sessionLifecycle.js";
 import { resolveSessionBrowserModelDisplayName } from "../browser/modelDisplay.js";
 
@@ -10,12 +11,12 @@ const isRich = (rich?: boolean): boolean =>
   rich ?? Boolean(process.stdout.isTTY && chalk.level > 0);
 const dim = (text: string, rich: boolean): string => (rich ? kleur.dim(text) : text);
 
-export const STATUS_PAD = 9;
-export const MODEL_PAD = 13;
-export const MODE_PAD = 7;
-export const TIMESTAMP_PAD = 19;
-export const CHARS_PAD = 5;
-export const COST_PAD = 7;
+const STATUS_PAD = 9;
+const MODEL_PAD = 13;
+const MODE_PAD = 7;
+const TIMESTAMP_PAD = 19;
+const CHARS_PAD = 5;
+const COST_PAD = 7;
 
 interface FormatSessionTableRowOptions {
   rich?: boolean;
@@ -65,27 +66,19 @@ export function resolveSessionCost(meta: SessionMetadata): number | null {
   if (meta.usage?.cost != null) {
     return meta.usage.cost;
   }
-  if (!meta.model || !meta.usage) {
+  // A multi-model total cannot be priced using only the primary model.
+  if (!meta.model || !meta.usage || (meta.models?.length ?? 0) > 1) {
     return null;
   }
-  const pricing = MODEL_CONFIGS[meta.model as keyof typeof MODEL_CONFIGS]?.pricing;
-  if (!pricing) {
-    return null;
-  }
-  const input = meta.usage.inputTokens ?? 0;
-  const output = meta.usage.outputTokens ?? 0;
+  const config = getBundledModelConfig(meta.model);
+  if (!config) return null;
+  const { pricing } = applyModelOverride(config, meta.model, meta.options?.modelOverrides);
   const cost =
-    estimateUsdCost({
-      usage: { inputTokens: input, outputTokens: output },
-      pricing: {
-        inputUsdPerToken: pricing.inputPerToken,
-        outputUsdPerToken: pricing.outputPerToken,
-      },
-    })?.totalUsd ?? 0;
+    estimateModelCost(pricing, meta.usage.inputTokens ?? 0, meta.usage.outputTokens ?? 0) ?? 0;
   return cost > 0 ? cost : null;
 }
 
-export function formatTimestampAligned(iso: string): string {
+function formatTimestampAligned(iso: string): string {
   const date = new Date(iso);
   const locale = "en-US";
   const opts: Intl.DateTimeFormatOptions = {

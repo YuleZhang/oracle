@@ -1,23 +1,16 @@
 import OpenAI from "openai";
-import type {
-  ChatCompletion,
-  ChatCompletionChunk,
-  ChatCompletionCreateParamsStreaming,
-  ChatCompletionCreateParamsNonStreaming,
-} from "openai/resources/chat";
+import type { ChatCompletion, ChatCompletionCreateParamsNonStreaming } from "openai/resources/chat";
 import path from "node:path";
 import { createRequire } from "node:module";
 import type {
-  AzureOptions,
   ClientFactory,
   ClientLike,
   OracleRequestBody,
   OracleResponse,
   ResponseStreamLike,
-  ModelName,
 } from "./types.js";
 import { createGeminiClient } from "./gemini.js";
-import { createClaudeClient } from "./claude.js";
+import { claudeLimitReason, createClaudeClient } from "./claude.js";
 import { isOpenRouterBaseUrl } from "./modelResolver.js";
 import { isCustomBaseUrl } from "./baseUrl.js";
 
@@ -28,25 +21,13 @@ export function buildAzureResponsesBaseUrl(endpoint: string): string {
 export function createDefaultClientFactory(): ClientFactory {
   const customFactory = loadCustomClientFactory();
   if (customFactory) return customFactory;
-  return (
-    key: string,
-    options?: {
-      baseUrl?: string;
-      azure?: AzureOptions;
-      model?: ModelName;
-      resolvedModelId?: string;
-      httpTimeoutMs?: number;
-    },
-  ): ClientLike => {
+  return (key, options): ClientLike => {
     const openRouter = isOpenRouterBaseUrl(options?.baseUrl);
     const customProxy = isCustomBaseUrl(options?.baseUrl);
 
-    // When using any custom/proxy base URL (OpenRouter, LiteLLM, vLLM, Together, etc.),
-    // route ALL models through the OpenAI chat/completions adapter instead of native SDKs
-    // which would reject the proxy's API key.
+    // Gateways accept OpenAI chat completions, including for otherwise native models.
     if (!openRouter && !customProxy) {
       if (options?.model?.startsWith("gemini")) {
-        // Gemini client uses its own SDK; allow passing the already-resolved id for transparency/logging.
         return createGeminiClient(key, options.model, options.resolvedModelId);
       }
       if (options?.model?.startsWith("claude")) {
@@ -54,34 +35,24 @@ export function createDefaultClientFactory(): ClientFactory {
       }
     }
 
-    let instance: OpenAI;
-    const defaultHeaders: Record<string, string> | undefined = openRouter
-      ? buildOpenRouterHeaders()
-      : undefined;
-
     const httpTimeoutMs =
       typeof options?.httpTimeoutMs === "number" &&
       Number.isFinite(options.httpTimeoutMs) &&
       options.httpTimeoutMs > 0
         ? options.httpTimeoutMs
         : 20 * 60 * 1000;
-    if (options?.azure?.endpoint) {
-      instance = new OpenAI({
-        apiKey: key,
-        timeout: httpTimeoutMs,
-        baseURL: buildAzureResponsesBaseUrl(options.azure.endpoint),
-      });
-    } else {
-      instance = new OpenAI({
-        apiKey: key,
-        timeout: httpTimeoutMs,
-        baseURL: options?.baseUrl,
-        defaultHeaders,
-      });
-    }
-
+    const instance = new OpenAI({
+      apiKey: key,
+      timeout: httpTimeoutMs,
+      ...(options?.azure?.endpoint
+        ? { baseURL: buildAzureResponsesBaseUrl(options.azure.endpoint) }
+        : {
+            baseURL: options?.baseUrl,
+            defaultHeaders: openRouter ? buildOpenRouterHeaders() : undefined,
+          }),
+    });
     if (openRouter || customProxy) {
-      return buildOpenRouterCompletionClient(instance);
+      return buildOpenRouterCompletionClient(instance, options?.model);
     }
 
     return {
@@ -97,7 +68,7 @@ export function createDefaultClientFactory(): ClientFactory {
   };
 }
 
-function buildOpenRouterHeaders(): Record<string, string> | undefined {
+function buildOpenRouterHeaders(): Record<string, string> {
   const headers: Record<string, string> = {};
   const referer =
     process.env.OPENROUTER_REFERER ??
@@ -120,21 +91,20 @@ function loadCustomClientFactory(): ClientFactory | null {
   }
 
   if (override === "INLINE_TEST_FACTORY") {
-    return () =>
-      ({
-        responses: {
-          create: async () => ({ id: "inline-test", status: "completed" }),
-          stream: async () => ({
-            [Symbol.asyncIterator]: () => ({
-              async next() {
-                return { done: true, value: undefined };
-              },
-            }),
-            finalResponse: async () => ({ id: "inline-test", status: "completed" }),
+    return () => ({
+      responses: {
+        create: async () => ({ id: "inline-test", status: "completed" }),
+        stream: async () => ({
+          [Symbol.asyncIterator]: () => ({
+            async next() {
+              return { done: true, value: undefined };
+            },
           }),
-          retrieve: async (id: string) => ({ id, status: "completed" }),
-        },
-      }) as unknown as ClientLike;
+          finalResponse: async () => ({ id: "inline-test", status: "completed" }),
+        }),
+        retrieve: async (id: string) => ({ id, status: "completed" }),
+      },
+    });
   }
   try {
     const require = createRequire(import.meta.url);
@@ -158,10 +128,8 @@ function loadCustomClientFactory(): ClientFactory | null {
   return null;
 }
 
-// Exposed for tests
-export { loadCustomClientFactory as __loadCustomClientFactory };
-
-function buildOpenRouterCompletionClient(instance: OpenAI): ClientLike {
+function buildOpenRouterCompletionClient(instance: OpenAI, selectedModel?: string): ClientLike {
+  const claudeId = /^(?:anthropic\/)?claude-/;
   const adaptRequest = (body: OracleRequestBody) => {
     const messages: { role: "system" | "user" | "assistant"; content: string }[] = [];
     if (body.instructions) {
@@ -173,7 +141,7 @@ function buildOpenRouterCompletionClient(instance: OpenAI): ClientLike {
         .filter((t) => t)
         .join("\n\n");
       messages.push({
-        role: (entry.role as "user" | "assistant" | "system") ?? "user",
+        role: entry.role ?? "user",
         content: textParts,
       });
     }
@@ -184,38 +152,53 @@ function buildOpenRouterCompletionClient(instance: OpenAI): ClientLike {
       // Custom gateways use Chat Completions, whose effort field differs from Responses.
       ...(body.reasoning?.effort ? { reasoning_effort: body.reasoning.effort } : {}),
     };
-    const streaming: ChatCompletionCreateParamsStreaming = { ...base, stream: true };
-    const nonStreaming: ChatCompletionCreateParamsNonStreaming = { ...base, stream: false };
-    return { streaming, nonStreaming };
+    return base;
   };
 
-  const adaptResponse = (response: ChatCompletion): OracleResponse => {
-    const text = response.choices?.[0]?.message?.content ?? "";
-    const usage = {
-      input_tokens: response.usage?.prompt_tokens ?? 0,
-      output_tokens: response.usage?.completion_tokens ?? 0,
-      reasoning_tokens: response.usage?.completion_tokens_details?.reasoning_tokens,
-      total_tokens: response.usage?.total_tokens ?? 0,
-    };
-    return {
-      id: response.id ?? `openrouter-${Date.now()}`,
-      status: "completed",
-      output_text: [text],
-      output: [{ type: "text", text }],
-      usage,
-    };
-  };
+  function claudeLimit(
+    model: string,
+    choice?: { finish_reason: string | null; native_finish_reason?: string },
+  ) {
+    if (!claudeId.test(model) && !claudeId.test(selectedModel ?? "")) return undefined;
+    return (
+      claudeLimitReason(choice?.native_finish_reason) ?? claudeLimitReason(choice?.finish_reason)
+    );
+  }
+
+  const adaptResponse = (
+    id: string | undefined,
+    text: string,
+    usage: ChatCompletion["usage"],
+    limit?: string,
+  ): OracleResponse => ({
+    id: id ?? `openrouter-${Date.now()}`,
+    status: limit ? "incomplete" : "completed",
+    ...(limit && { incomplete_details: { reason: limit } }),
+    output_text: [text],
+    output: [{ type: "text", text }],
+    usage: usage && {
+      input_tokens: usage.prompt_tokens,
+      input_tokens_details: usage.prompt_tokens_details,
+      output_tokens: usage.completion_tokens,
+      reasoning_tokens: usage.completion_tokens_details?.reasoning_tokens,
+      total_tokens: usage.total_tokens,
+    },
+  });
 
   const stream = async (body: OracleRequestBody): Promise<ResponseStreamLike> => {
-    const { streaming } = adaptRequest(body);
+    const streaming = { ...adaptRequest(body), stream: true as const };
     let finalUsage: ChatCompletion["usage"] | undefined;
     let finalId: string | undefined;
+    let limit: string | undefined;
     let aggregated = "";
 
     async function* iterator() {
       const completion = await instance.chat.completions.create(streaming);
-      for await (const chunk of completion as AsyncIterable<ChatCompletionChunk>) {
+      let receivedChunk = false;
+      for await (const chunk of completion) {
+        receivedChunk = true;
         finalId = chunk.id ?? finalId;
+        limit ??= claudeLimit(body.model, chunk.choices?.[0]);
         const delta = chunk.choices?.[0]?.delta?.content ?? "";
         if (delta) {
           aggregated += delta;
@@ -224,6 +207,11 @@ function buildOpenRouterCompletionClient(instance: OpenAI): ClientLike {
         if (chunk.usage) {
           finalUsage = chunk.usage;
         }
+      }
+      if (!receivedChunk) {
+        throw new Error(
+          "Gateway returned no chat completion chunks. Check that it supports streaming.",
+        );
       }
     }
 
@@ -234,22 +222,26 @@ function buildOpenRouterCompletionClient(instance: OpenAI): ClientLike {
         return gen;
       },
       async finalResponse(): Promise<OracleResponse> {
-        return adaptResponse({
-          id: finalId ?? `openrouter-${Date.now()}`,
-          choices: [{ message: { role: "assistant", content: aggregated } }],
-          usage: finalUsage ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
-          created: Math.floor(Date.now() / 1000),
-          model: "",
-          object: "chat.completion",
-        } as ChatCompletion);
+        // A caller may ask for the final answer before reading any deltas.
+        for await (const _ of gen) {
+          /* drain the remaining chunks */
+        }
+        return adaptResponse(finalId, aggregated, finalUsage, limit);
       },
     };
   };
 
   const create = async (body: OracleRequestBody): Promise<OracleResponse> => {
-    const { nonStreaming } = adaptRequest(body);
-    const response = (await instance.chat.completions.create(nonStreaming)) as ChatCompletion;
-    return adaptResponse(response);
+    const response = await instance.chat.completions.create({
+      ...adaptRequest(body),
+      stream: false,
+    });
+    return adaptResponse(
+      response.id,
+      response.choices?.[0]?.message?.content ?? "",
+      response.usage,
+      claudeLimit(body.model, response.choices?.[0]),
+    );
   };
 
   return {

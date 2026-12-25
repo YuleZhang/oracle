@@ -14,9 +14,9 @@ import type {
   RunOracleResult,
   ModelName,
 } from "./types.js";
-import { DEFAULT_SYSTEM_PROMPT, TOKENIZER_OPTIONS } from "./config.js";
+import { ADAPTIVE_CLAUDE_MODELS, DEFAULT_MODEL, TOKENIZER_OPTIONS } from "./config.js";
 import { readFiles } from "./files.js";
-import { buildPrompt, buildRequestBody } from "./request.js";
+import { buildPrompt, buildRunRequest } from "./request.js";
 import { estimateRequestTokens } from "./tokenEstimate.js";
 import { formatElapsed } from "./format.js";
 import { formatFinishLine } from "./finishLine.js";
@@ -39,8 +39,8 @@ import { resolveClaudeModelId } from "./claude.js";
 import { renderMarkdownAnsi } from "../cli/markdownRenderer.js";
 import { createMarkdownStreamer } from "markdansi";
 import { executeBackgroundResponse } from "./background.js";
-import { formatTokenEstimate, formatTokenValue, resolvePreviewMode } from "./runUtils.js";
-import { estimateUsdCost } from "tokentally";
+import { formatTokenCount, formatTokenSummary, resolvePreviewMode } from "./runUtils.js";
+import { estimateModelCost } from "./pricing.js";
 import {
   isOpenRouterBaseUrl,
   isProModel,
@@ -73,6 +73,27 @@ type ReasoningCapabilities = {
 // capability separate from GPT_5_6_API_MODELS so adding a model cannot
 // accidentally inherit a family's exact option set.
 const MODEL_REASONING_CAPABILITIES: ReadonlyMap<string, ReasoningCapabilities> = new Map([
+  [
+    "gpt-6.3-astra",
+    { efforts: new Set(["low", "medium", "high", "xhigh", "max"]), modes: new Set(["standard"]) },
+  ],
+  ...[
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
+    "gpt-6.1-sol",
+    "gpt-6.1-terra",
+    "gpt-6-sol",
+    "gpt-6-luna",
+  ].map((model): [string, ReasoningCapabilities] => [
+    model,
+    { efforts: new Set(["low", "medium", "high", "xhigh", "max"]), modes: REASONING_MODES },
+  ]),
+  ...Object.values(ADAPTIVE_CLAUDE_MODELS)
+    .flatMap(({ model, openRouterId }) => [model, openRouterId])
+    .map((model): [string, ReasoningCapabilities] => [
+      model,
+      { efforts: new Set(["low", "medium", "high", "xhigh", "max"]), modes: new Set() },
+    ]),
   [
     "gpt-6-astra",
     { efforts: new Set(["low", "medium", "high", "xhigh", "max"]), modes: REASONING_MODES },
@@ -126,6 +147,24 @@ function runtimeKeySource({
   return optionsApiKey ? "apiKey option" : route.keySource;
 }
 
+export function assertSupportedReasoningMode(
+  model: ModelName,
+  reasoningMode: NonNullable<RunOracleOptions["reasoningMode"]>,
+  reasoningEffort?: RunOracleOptions["reasoningEffort"],
+): void {
+  const capabilities = MODEL_REASONING_CAPABILITIES.get(model);
+  if (capabilities && !capabilities.modes.has(reasoningMode)) {
+    const guidance =
+      model === "gpt-6.3-astra" && reasoningMode === "pro"
+        ? " Use --model gpt-6.2-astra --reasoning-mode pro to keep Pro."
+        : "";
+    throw new PromptValidationError(
+      `Reasoning mode "${reasoningMode}" is not supported for ${model}.${guidance}`,
+      { model, reasoningEffort, reasoningMode },
+    );
+  }
+}
+
 function validateReasoningOptions(
   options: RunOracleOptions,
   route: ResolvedProviderRoute,
@@ -154,12 +193,13 @@ function validateReasoningOptions(
       ? `Reasoning mode "${reasoningMode}"`
       : `Reasoning effort "${reasoningEffort}"`;
     const guidance = reasoningMode
-      ? `Use --model gpt-5.6-sol --reasoning-mode ${reasoningMode}.`
-      : `Use --model gpt-5.6-sol --reasoning-effort ${reasoningEffort}.`;
-    throw new PromptValidationError(
-      `${option} is available only for GPT-5.6 or GPT-6 Astra API models. ${guidance}`,
-      { model: options.model, reasoningEffort, reasoningMode },
-    );
+      ? `Use --model gpt-6.2-astra --reasoning-mode ${reasoningMode}.`
+      : `Use --model ${DEFAULT_MODEL} --reasoning-effort ${reasoningEffort}.`;
+    throw new PromptValidationError(`${option} is unavailable for ${options.model}. ${guidance}`, {
+      model: options.model,
+      reasoningEffort,
+      reasoningMode,
+    });
   }
   if (effectiveEffort && capabilities && !capabilities.efforts.has(effectiveEffort)) {
     throw new PromptValidationError(
@@ -167,12 +207,7 @@ function validateReasoningOptions(
       { model: options.model, reasoningEffort: effectiveEffort, reasoningMode },
     );
   }
-  if (reasoningMode && capabilities && !capabilities.modes.has(reasoningMode)) {
-    throw new PromptValidationError(
-      `Reasoning mode "${reasoningMode}" is not supported for ${options.model}. Expected standard or pro.`,
-      { model: options.model, reasoningEffort, reasoningMode },
-    );
-  }
+  if (reasoningMode) assertSupportedReasoningMode(options.model, reasoningMode, reasoningEffort);
   if (
     reasoningMode &&
     !route.isAzureOpenAI &&
@@ -291,13 +326,28 @@ export async function runOracle(
     openRouterApiKey: resolverOpenRouterApiKey,
     modelOverrides: options.modelOverrides,
   });
+  if (modelConfig.lifecycle === "retired") {
+    throw new PromptValidationError(
+      `${options.model} retired on ${modelConfig.retirementDate}. Select a current model explicitly.`,
+      { model: options.model },
+    );
+  }
+  if (
+    options.maxOutput &&
+    modelConfig.maxOutputTokens &&
+    options.maxOutput > modelConfig.maxOutputTokens
+  ) {
+    throw new PromptValidationError(
+      `${options.model} supports at most ${modelConfig.maxOutputTokens} output tokens.`,
+      { model: options.model, maxOutput: options.maxOutput },
+    );
+  }
   // Validate the resolved default as well as explicit flags. This catches a
   // model override such as Astra + reasoning.effort=none, while allowing an
   // explicit supported effort to replace an invalid bundled/overridden default.
   validateReasoningOptions(options, route, modelConfig);
   const isLongRunningModel = isProTierModel;
   const supportsBackground = modelConfig.supportsBackground !== false;
-  const useBackground = supportsBackground ? (options.background ?? isLongRunningModel) : false;
 
   const inputTokenBudget = options.maxInput ?? modelConfig.inputLimit;
   const files = await readFiles(options.file ?? [], {
@@ -337,7 +387,6 @@ export async function runOracle(
   const totalFileTokens = fileTokenInfo.totalTokens;
   logVerbose(`Attached files use ${totalFileTokens.toLocaleString()} tokens`);
 
-  const systemPrompt = options.system?.trim() || DEFAULT_SYSTEM_PROMPT;
   const promptWithFiles = buildPrompt(options.prompt, files, cwd);
   const fileCount = files.length;
   const richTty = allowStdout && process.stdout.isTTY && chalk.level > 0;
@@ -355,10 +404,14 @@ export async function runOracle(
     options.httpTimeoutMs > 0
       ? options.httpTimeoutMs
       : timeoutMs;
-  // Track the concrete model id we dispatch to (especially for Gemini preview aliases)
+  // The CLI and multi-model runner prefill the native ID before the route is known.
+  const useRoutedClaudeId =
+    resolverOpenRouterApiKey &&
+    Object.hasOwn(ADAPTIVE_CLAUDE_MODELS, options.model) &&
+    options.effectiveModelId === options.model;
   const effectiveModelId =
     azureDeploymentName ??
-    options.effectiveModelId ??
+    (useRoutedClaudeId ? modelConfig.apiModel : options.effectiveModelId) ??
     // A user-config apiModel override (known models only) wins over Gemini alias remapping.
     resolveOverriddenApiModel(options.model, options.modelOverrides) ??
     (options.model.startsWith("gemini")
@@ -367,24 +420,12 @@ export async function runOracle(
   if (!isPreview && options.previousResponseId) {
     log(dim(`Continuing from response ${options.previousResponseId}`));
   }
-  const requestBody = buildRequestBody({
-    modelConfig,
-    reasoningEffort: options.reasoningEffort,
-    reasoningMode: options.reasoningMode,
-    systemPrompt,
-    userPrompt: promptWithFiles,
-    searchEnabled,
-    maxOutputTokens: options.maxOutput,
-    background: useBackground,
-    // Storing makes follow-ups possible (Responses API chaining relies on stored response state).
-    storeResponse: useBackground || Boolean(options.previousResponseId),
-    previousResponseId: options.previousResponseId,
-  });
+  const requestBody = buildRunRequest(options, modelConfig, promptWithFiles);
+  const useBackground = requestBody.background === true;
   requestBody.model = effectiveModelId;
   const estimatedInputTokens = estimateRequestTokens(requestBody, modelConfig);
-  const tokenLabel = formatTokenEstimate(estimatedInputTokens, (text) =>
-    richTty ? chalk.green(text) : text,
-  );
+  const estimate = formatTokenCount(estimatedInputTokens);
+  const tokenLabel = richTty ? chalk.green(estimate) : estimate;
   const fileLabel = richTty ? chalk.magenta(fileCount.toString()) : fileCount.toString();
   const filesPhrase = fileCount === 0 ? "no files" : `${fileLabel} files`;
   const headerModelLabelBase = richTty ? chalk.cyan(modelConfig.model) : modelConfig.model;
@@ -622,13 +663,13 @@ export async function runOracle(
         for await (const event of stream) {
           throwIfTimedOut();
           const isTextDelta = event.type === "chunk" || event.type === "response.output_text.delta";
-          if (!isTextDelta) continue;
+          if (!isTextDelta || typeof event.delta !== "string" || !event.delta) continue;
 
           stopOscProgress();
           stopHeartbeatNow();
           sawTextDelta = true;
           ensureAnswerHeader();
-          if (options.silent || typeof event.delta !== "string") continue;
+          if (options.silent) continue;
 
           // Always keep the log/bookkeeping sink up to date.
           sinkWrite(event.delta);
@@ -686,35 +727,87 @@ export async function runOracle(
 
   logVerbose(`Response status: ${response.status ?? "completed"}`);
 
-  if (response.status && response.status !== "completed") {
-    // API can reply `in_progress` even after the stream closes; give it a brief grace poll.
-    if (response.id && response.status === "in_progress") {
-      const polishingStart = now();
-      const pollIntervalMs = 2_000;
-      const maxWaitMs = 180_000;
-      log(chalk.dim("Response still in_progress; polling until completion..."));
-      // Short polling loop — we don't want to hang forever, just catch late finalization.
-      while (now() - polishingStart < maxWaitMs) {
-        throwIfTimedOut();
-        await wait(pollIntervalMs);
-        const refreshed = await clientInstance.responses.retrieve(response.id);
-        if (refreshed.status === "completed") {
-          response = refreshed;
-          break;
-        }
+  // API can reply `in_progress` even after the stream closes; give it a brief grace poll.
+  if (response.id && response.status === "in_progress") {
+    const polishingStart = now();
+    const pollIntervalMs = 2_000;
+    const maxWaitMs = 180_000;
+    log(chalk.dim("Response still in_progress; polling until completion..."));
+    // Short polling loop — we don't want to hang forever, just catch late finalization.
+    while (now() - polishingStart < maxWaitMs) {
+      throwIfTimedOut();
+      await wait(pollIntervalMs);
+      const refreshed = await clientInstance.responses.retrieve(response.id);
+      if (refreshed.status === "completed") {
+        response = refreshed;
+        break;
       }
     }
+  }
 
-    if (response.status !== "completed") {
-      const detail =
-        response.error?.message || response.incomplete_details?.reason || response.status;
-      log(
-        chalk.yellow(
-          `API ended the run early (status=${response.status}${response.incomplete_details?.reason ? `, reason=${response.incomplete_details.reason}` : ""}).`,
-        ),
-      );
-      throw new OracleResponseError(`Response did not complete: ${detail}`, response);
+  const rawUsage = response.usage ?? {};
+  // The Responses API nests reasoning under output_tokens_details.
+  const usage = {
+    ...rawUsage,
+    reasoning_tokens: rawUsage.reasoning_tokens ?? rawUsage.output_tokens_details?.reasoning_tokens,
+  };
+  const inputTokens = usage.input_tokens ?? estimatedInputTokens;
+  const reasoningTokens = usage.reasoning_tokens ?? 0;
+  // OpenAI counts reasoning inside output_tokens. xAI reports it outside output_tokens, so its
+  // total is input plus output plus reasoning, and bills it at the output rate. Gateways that
+  // fold reasoning into output_tokens break that sum.
+  const reasoningOutsideOutput =
+    modelConfig.provider === "xai" &&
+    usage.total_tokens === (usage.input_tokens ?? 0) + (usage.output_tokens ?? 0) + reasoningTokens;
+  const outputTokens = (usage.output_tokens ?? 0) + (reasoningOutsideOutput ? reasoningTokens : 0);
+  const totalTokens = usage.total_tokens ?? inputTokens + outputTokens;
+  const cost = estimateModelCost(
+    modelConfig.pricing,
+    inputTokens,
+    outputTokens,
+    usage.input_tokens_details,
+  );
+
+  const totals = {
+    inputTokens,
+    outputTokens,
+    reasoningTokens,
+    totalTokens,
+    ...(cost != null ? { cost } : {}),
+  };
+  if (response.status && response.status !== "completed") {
+    if (response.status === "incomplete" && !sawTextDelta && !options.silent) {
+      const partial = extractTextOutput(response);
+      if (partial) {
+        ensureAnswerHeader();
+        sinkWrite(partial);
+        stdoutWrite(partial);
+        log("");
+      }
     }
+    const detail =
+      response.error?.message || response.incomplete_details?.reason || response.status;
+    log(
+      chalk.yellow(
+        `API ended the run early (status=${response.status}${response.incomplete_details?.reason ? `, reason=${response.incomplete_details.reason}` : ""}).`,
+      ),
+    );
+    const billedUsage =
+      response.status === "incomplete" &&
+      (usage.input_tokens != null || usage.output_tokens != null)
+        ? totals
+        : undefined;
+    if (billedUsage) {
+      const { line1 } = formatFinishLine({
+        elapsedMs,
+        model: modelConfig.model,
+        costUsd: cost,
+        tokensPart: formatTokenSummary(billedUsage, usage),
+        summaryExtraParts: ["incomplete"],
+      });
+      log(chalk.yellow(line1));
+    }
+    throw new OracleResponseError(`Response did not complete: ${detail}`, response, billedUsage);
   }
 
   const answerText = extractTextOutput(response);
@@ -742,48 +835,12 @@ export async function runOracle(
     }
   }
 
-  const rawUsage = response.usage ?? {};
-  // The Responses API nests reasoning under output_tokens_details.
-  const usage = {
-    ...rawUsage,
-    reasoning_tokens: rawUsage.reasoning_tokens ?? rawUsage.output_tokens_details?.reasoning_tokens,
-  };
-  const inputTokens = usage.input_tokens ?? estimatedInputTokens;
-  const reasoningTokens = usage.reasoning_tokens ?? 0;
-  // OpenAI counts reasoning inside output_tokens. xAI reports it outside output_tokens, so its
-  // total is input plus output plus reasoning, and bills it at the output rate. Gateways that
-  // fold reasoning into output_tokens break that sum.
-  const reasoningOutsideOutput =
-    modelConfig.provider === "xai" &&
-    usage.total_tokens === (usage.input_tokens ?? 0) + (usage.output_tokens ?? 0) + reasoningTokens;
-  const outputTokens = (usage.output_tokens ?? 0) + (reasoningOutsideOutput ? reasoningTokens : 0);
-  const totalTokens = usage.total_tokens ?? inputTokens + outputTokens;
-  const pricing = modelConfig.pricing ?? undefined;
-  const cost = pricing
-    ? estimateUsdCost({
-        usage: { inputTokens, outputTokens, reasoningTokens, totalTokens },
-        pricing: {
-          inputUsdPerToken: pricing.inputPerToken,
-          outputUsdPerToken: pricing.outputPerToken,
-        },
-      })?.totalUsd
-    : undefined;
-
   const effortLabel = options.reasoningEffort ?? modelConfig.reasoning?.effort;
   const reasoningLabel = [options.reasoningMode, effortLabel].filter(Boolean).join("/");
   const modelLabel = reasoningLabel ? `${modelConfig.model}[${reasoningLabel}]` : modelConfig.model;
   const sessionIdContainsModel =
     typeof options.sessionId === "string" &&
     options.sessionId.toLowerCase().includes(modelConfig.model.toLowerCase());
-  const tokensDisplay = [inputTokens, outputTokens, reasoningTokens, totalTokens]
-    .map((value, index) => formatTokenValue(value, usage, index))
-    .join("/");
-  const tokensPart = (() => {
-    const parts = tokensDisplay.split("/");
-    if (parts.length !== 4) return tokensDisplay;
-    return `↑${parts[0]} ↓${parts[1]} ↻${parts[2]} Δ${parts[3]}`;
-  })();
-
   const modelPart = sessionIdContainsModel ? null : modelLabel;
   const actualInput = usage.input_tokens;
   const estActualPart = (() => {
@@ -803,7 +860,7 @@ export async function runOracle(
     elapsedMs,
     model: modelPart,
     costUsd: cost ?? null,
-    tokensPart,
+    tokensPart: formatTokenSummary(totals, usage),
     summaryExtraParts: options.sessionId ? [`sid=${options.sessionId}`] : null,
     detailParts: [
       estActualPart,
@@ -822,14 +879,9 @@ export async function runOracle(
 
   return {
     mode: "live",
+    fileCount,
     response,
-    usage: {
-      inputTokens,
-      outputTokens,
-      reasoningTokens,
-      totalTokens,
-      ...(cost != null ? { cost } : {}),
-    },
+    usage: totals,
     elapsedMs,
   };
 }

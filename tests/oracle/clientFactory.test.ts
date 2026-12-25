@@ -9,6 +9,9 @@ describe("createDefaultClientFactory", () => {
 
   afterEach(() => {
     delete process.env.ORACLE_CLIENT_FACTORY;
+    vi.doUnmock("openai");
+    vi.doUnmock("../../src/oracle/gemini.js");
+    vi.doUnmock("../../src/oracle/claude.js");
     vi.restoreAllMocks();
   });
 
@@ -130,155 +133,178 @@ describe("createDefaultClientFactory", () => {
     });
   });
 
-  test("forwards reasoning effort through the custom-gateway chat/completions adapter", async () => {
-    process.env.ORACLE_CLIENT_FACTORY = "";
-    const captured: Array<Record<string, unknown>> = [];
-
-    class MockOpenAI {
-      responses = {
-        create: async () => ({ id: "unused", status: "completed" }),
-        stream: async () => ({
-          [Symbol.asyncIterator]: () => ({
-            async next() {
-              return { done: true, value: undefined };
-            },
-          }),
-          finalResponse: async () => ({ id: "unused", status: "completed" }),
-        }),
-        retrieve: async (id: string) => ({ id, status: "completed" }),
+  test.each([true, false])(
+    "maps gateway requests and token usage (stream=%s)",
+    async (streaming) => {
+      const usage = {
+        prompt_tokens: 100,
+        prompt_tokens_details: { cached_tokens: 50, cache_write_tokens: 10 },
+        completion_tokens: 80,
+        completion_tokens_details: { reasoning_tokens: 60 },
+        total_tokens: 180,
       };
-      chat = {
-        completions: {
-          create: async (params: Record<string, unknown>) => {
-            captured.push(params);
-            return {
-              id: "cmpl-test",
-              choices: [{ message: { role: "assistant", content: "42" } }],
-              usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
-              created: 0,
-              model: "gateway-model",
-              object: "chat.completion",
-            };
-          },
+      async function* chunks() {
+        yield { id: "cmpl-test", choices: [{ delta: { content: "o" } }] };
+        yield { choices: [{ delta: { content: "k" } }] };
+        yield { choices: [], usage };
+      }
+      const create = vi.fn(async ({ stream }: Record<string, unknown>) =>
+        stream ? chunks() : { id: "cmpl-test", choices: [{ message: { content: "ok" } }], usage },
+      );
+      vi.doMock("openai", () => ({
+        default: class {
+          chat = { completions: { create } };
         },
+      }));
+      const { createDefaultClientFactory } = await import("../../src/oracle/client.js");
+      const client = createDefaultClientFactory()("fixture", {
+        baseUrl: "https://gateway.example/v1",
+      });
+      const request: OracleRequestBody = {
+        model: "gateway-model",
+        instructions: "sys",
+        input: [{ role: "user", content: [{ type: "input_text", text: "hi" }] }],
+        reasoning: { effort: "xhigh" },
+        max_output_tokens: 64,
       };
+      let response;
+      if (streaming) {
+        const stream = await client.responses.stream(request);
+        const text = [];
+        for await (const event of stream) text.push(event.delta);
+        expect(text).toEqual(["o", "k"]);
+        response = await stream.finalResponse();
+      } else {
+        response = await client.responses.create(request);
+      }
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(create.mock.calls[0][0]).toMatchObject({
+        model: "gateway-model",
+        reasoning_effort: "xhigh",
+        max_tokens: 64,
+        stream: streaming,
+        messages: [
+          { role: "system", content: "sys" },
+          { role: "user", content: "hi" },
+        ],
+      });
+      expect(response).toMatchObject({
+        id: "cmpl-test",
+        output_text: ["ok"],
+        usage: {
+          input_tokens: 100,
+          input_tokens_details: { cached_tokens: 50, cache_write_tokens: 10 },
+          output_tokens: 80,
+          reasoning_tokens: 60,
+          total_tokens: 180,
+        },
+      });
+
+      await client.responses.create({ ...request, reasoning: undefined });
+      expect(create.mock.calls[1][0]).not.toHaveProperty("reasoning_effort");
+    },
+  );
+
+  test.each([true, false])(
+    "preserves incomplete Claude gateway text and usage (stream=%s)",
+    async (streaming) => {
+      const choice = {
+        finish_reason: "length",
+        delta: { content: "partial" },
+        message: { content: "partial" },
+      };
+      const usage = { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30 };
+      async function* chunks() {
+        yield { choices: [choice] };
+        yield { choices: [], usage };
+      }
+      vi.doMock("openai", () => ({
+        default: class {
+          chat = {
+            completions: {
+              create: async () =>
+                streaming
+                  ? chunks()
+                  : {
+                      choices: [
+                        { ...choice, native_finish_reason: "model_context_window_exceeded" },
+                      ],
+                      usage,
+                    },
+            },
+          };
+        },
+      }));
+      const { createDefaultClientFactory } = await import("../../src/oracle/client.js");
+      const client = createDefaultClientFactory()("synthetic", {
+        baseUrl: "https://openrouter.ai/api/v1",
+        model: streaming ? "claude-opus-5-6" : undefined,
+      });
+      const body = {
+        model: streaming ? "custom/selected" : "anthropic/claude-opus-5.6",
+        instructions: "Synthetic",
+        input: [],
+      };
+      const result = streaming
+        ? await (await client.responses.stream(body)).finalResponse()
+        : await client.responses.create(body);
+      expect(result).toMatchObject({
+        status: "incomplete",
+        output_text: ["partial"],
+        usage: { total_tokens: 30 },
+        incomplete_details: {
+          reason: expect.stringContaining(streaming ? "output or context" : "context window"),
+        },
+      });
+    },
+  );
+
+  test("leaves usage unknown when a truncated Claude stream has no usage chunk", async () => {
+    async function* chunks() {
+      yield { choices: [{ finish_reason: "length", delta: { content: "partial" } }] };
     }
-
-    vi.doMock("openai", () => ({ __esModule: true, default: MockOpenAI }));
-
+    vi.doMock("openai", () => ({
+      default: class {
+        chat = { completions: { create: chunks } };
+      },
+    }));
     const { createDefaultClientFactory } = await import("../../src/oracle/client.js");
-    const factory = createDefaultClientFactory();
-    const client = factory("key", { model: "gpt-5.5", baseUrl: "https://litellm.test/v1" });
-
-    await client.responses.create({
-      model: "gateway-model",
-      instructions: "sys",
-      input: [{ role: "user", content: [{ type: "input_text", text: "2+2?" }] }],
-      reasoning: { effort: "xhigh" },
-      max_output_tokens: 64,
+    const client = createDefaultClientFactory()("synthetic", {
+      baseUrl: "https://gateway.example/v1",
     });
-
-    expect(captured).toHaveLength(1);
-    expect(captured[0]).toMatchObject({
-      model: "gateway-model",
-      reasoning_effort: "xhigh",
-      max_tokens: 64,
-      stream: false,
+    const stream = await client.responses.stream({
+      model: "claude-sonnet-5-6",
+      instructions: "Synthetic",
+      input: [],
     });
+    const result = await stream.finalResponse();
+    expect(result.status).toBe("incomplete");
+    expect(result.usage).toBeUndefined();
   });
 
-  test("omits reasoning_effort when the request has no reasoning", async () => {
-    process.env.ORACLE_CLIENT_FACTORY = "";
-    const captured: Array<Record<string, unknown>> = [];
-
-    class MockOpenAI {
-      responses = {
-        create: async () => ({ id: "unused", status: "completed" }),
-        stream: async () => ({
-          [Symbol.asyncIterator]: () => ({
-            async next() {
-              return { done: true, value: undefined };
-            },
-          }),
-          finalResponse: async () => ({ id: "unused", status: "completed" }),
-        }),
-        retrieve: async (id: string) => ({ id, status: "completed" }),
-      };
-      chat = {
-        completions: {
-          create: async (params: Record<string, unknown>) => {
-            captured.push(params);
-            return {
-              id: "cmpl-test",
-              choices: [{ message: { role: "assistant", content: "ok" } }],
-              usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
-              created: 0,
-              model: "m",
-              object: "chat.completion",
-            };
-          },
-        },
-      };
-    }
-
-    vi.doMock("openai", () => ({ __esModule: true, default: MockOpenAI }));
-
-    const { createDefaultClientFactory } = await import("../../src/oracle/client.js");
-    const factory = createDefaultClientFactory();
-    const client = factory("key", { model: "gpt-5.1", baseUrl: "https://litellm.test/v1" });
-
-    await client.responses.create({
-      model: "gpt-5.1",
-      instructions: "sys",
-      input: [{ role: "user", content: [{ type: "input_text", text: "hi" }] }],
-    });
-
-    expect(captured).toHaveLength(1);
-    expect(captured[0]).not.toHaveProperty("reasoning_effort");
-  });
-
-  test("keeps gateway reasoning tokens from completion_tokens_details", async () => {
-    process.env.ORACLE_CLIENT_FACTORY = "";
-
-    class MockOpenAI {
-      chat = {
-        completions: {
-          create: async () => ({
-            id: "cmpl-test",
-            choices: [{ message: { role: "assistant", content: "ok" } }],
-            usage: {
-              prompt_tokens: 100,
-              completion_tokens: 80,
-              completion_tokens_details: { reasoning_tokens: 60 },
-              total_tokens: 180,
-            },
-            created: 0,
-            model: "m",
-            object: "chat.completion",
-          }),
-        },
-      };
-    }
-
-    vi.doMock("openai", () => ({ __esModule: true, default: MockOpenAI }));
-
-    const { createDefaultClientFactory } = await import("../../src/oracle/client.js");
-    const factory = createDefaultClientFactory();
-    const client = factory("key", { model: "gpt-5.1", baseUrl: "https://litellm.test/v1" });
-
-    const response = await client.responses.create({
-      model: "gpt-5.1",
-      instructions: "sys",
-      input: [{ role: "user", content: [{ type: "input_text", text: "hi" }] }],
-    });
-
-    expect(response.usage).toEqual({
-      input_tokens: 100,
-      output_tokens: 80,
-      reasoning_tokens: 60,
-      total_tokens: 180,
-    });
-  });
+  test.each(["iterate", "finalResponse"])(
+    "rejects a gateway that returns JSON instead of a stream without resubmitting (%s)",
+    async (consumer) => {
+      const fetch = vi
+        .spyOn(globalThis, "fetch")
+        .mockImplementation(async () =>
+          Response.json({ choices: [{ message: { content: "ignored stream flag" } }] }),
+        );
+      const { createDefaultClientFactory } = await import("../../src/oracle/client.js");
+      const client = createDefaultClientFactory()("fixture", {
+        baseUrl: "https://gateway.example/v1",
+      });
+      const stream = await client.responses.stream({
+        model: "gateway-model",
+        instructions: "sys",
+        input: [],
+      });
+      await expect(
+        consumer === "iterate" ? stream[Symbol.asyncIterator]().next() : stream.finalResponse(),
+      ).rejects.toThrow(/no chat completion chunks/i);
+      expect(fetch).toHaveBeenCalledOnce();
+    },
+  );
 
   test("creates OpenAI clients for default and Azure paths", async () => {
     process.env.ORACLE_CLIENT_FACTORY = "";

@@ -63,8 +63,7 @@ export function applyHelpStyling(program: Command, version: string, isTty: boole
 }
 
 function renderHelpBanner(version: string, colors: HelpColors): string {
-  const subtitle =
-    "Prompt + files required — GPT-5.5 Pro/GPT-5.5 for tough questions with code/file context.";
+  const subtitle = "Bundle your prompt and files to get a second opinion from another model.";
   return `${colors.banner(`Oracle CLI v${version}`)} ${colors.subtitle(`— ${subtitle}`)}\n`;
 }
 
@@ -95,7 +94,7 @@ function renderHelpFooter(program: Command, colors: HelpColors): string {
       "Build the bundle, print it, and copy it for manual paste into ChatGPT.",
     ),
     formatExample(
-      `${program.name()} --prompt "Cross-check the data layer assumptions" --models gpt-5.2-pro,gemini-3-pro --file "src/**/*.ts"`,
+      `${program.name()} --prompt "Cross-check the data layer assumptions" --models gpt-6.3-astra,gemini-4-carbon --file "src/**/*.ts"`,
       "Run multiple API models in one go and aggregate cost/usage.",
     ),
     formatExample(

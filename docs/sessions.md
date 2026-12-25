@@ -1,6 +1,6 @@
 ---
 title: Sessions
-description: "Every Oracle run is a stored session you can list, replay, follow up on, or prune. Background API runs detach by default; reattach later."
+description: "List, replay, continue, or prune stored sessions and reattach to a running command."
 ---
 
 Every Oracle run gets an id, a slug, and a folder. You can list runs, render the prompts you sent, replay the answer, and continue from any of them. This page is the lifecycle reference.
@@ -10,13 +10,16 @@ Every Oracle run gets an id, a slug, and a folder. You can list runs, render the
 ```
 ~/.oracle/sessions/<id>/
 ├── meta.json                # status, model(s), cost, lineage
-├── prompt.md                # assembled bundle (what was sent)
-├── response.md              # the model's answer (when complete)
-├── log.jsonl                # per-event log
+├── output.log               # terminal output, including the answer
+├── models/                  # per-model metadata and logs
 └── artifacts/               # browser-only: transcript, generated images/files, deep-research-report.md
 ```
 
 Override the root with `ORACLE_HOME_DIR=/some/path`.
+
+`oracle session <id> --path` lists `meta.json` as the request path for modern sessions. Read its `options` field for the saved prompt and file patterns. Older sessions may have a separate `request.json`.
+
+New session summaries count the files selected after expanding globs and exclusions. A bundle counts as its original files. Older sessions only saved the input patterns, so replay retains their original pattern count. Use `--write-output` to save a separate answer file.
 
 ## Listing
 
@@ -52,7 +55,7 @@ Use the slug or a unique id prefix; Oracle resolves both. `session` and `status`
 
 ## Reattach
 
-GPT-5.x Pro answers can take 10–60 minutes. API runs detach by default — Oracle returns the session id, you reattach later:
+For a single API model, the CLI detaches by default for Pro models and `--reasoning-mode pro`. Other API requests normally wait for completion. Use the printed session ID to check on a detached run.
 
 ```bash
 oracle status                  # find the running one
@@ -132,7 +135,7 @@ GPT-5.x Pro defaults to background; non-Pro models block by default. Override pe
 oracle status --clear --hours 168   # delete sessions older than a week
 ```
 
-`--clear` is destructive — preview without it first. Sessions are local files, so `rm -rf ~/.oracle/sessions/<id>` works too.
+`--clear` is destructive — preview without it first. Cleanup applies across models. Both `status` and `session` reject `--clear` with `--model` to avoid deleting sessions outside a filtered listing. Sessions are local files, so `rm -rf ~/.oracle/sessions/<id>` works too.
 
 ## Stale / zombie detection
 

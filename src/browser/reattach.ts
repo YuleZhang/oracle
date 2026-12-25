@@ -16,6 +16,7 @@ import type { BrowserLogger, ChromeClient } from "./types.js";
 import {
   launchChrome,
   connectToChrome,
+  connectToRemoteChrome,
   positionChromeWindowOffscreen,
   positionChromeWindowOnscreen,
   connectToRemoteChromeTarget,
@@ -49,7 +50,10 @@ import { waitForDeepResearchCompletion } from "./actions/deepResearch.js";
 import { CHROME_COOKIE_SYNC_WARNING, shouldSyncBrowserCookies } from "./policies.js";
 import type { BrowserRecoveryCapture } from "./recoveryTarget.js";
 import { BrowserCancellation, withoutBrowserCancellation } from "./cancellation.js";
-import { BrowserRunCancelledError } from "../oracle/errors.js";
+import { BrowserAutomationError, BrowserRunCancelledError } from "../oracle/errors.js";
+import { isRecoverableChatGptConversationUrl } from "./reattachability.js";
+import { readSubmittedPromptTurn } from "./promptFingerprint.js";
+import { withRendererWatchdog, type StartRendererWait } from "./rendererWatchdog.js";
 
 export interface ReattachDeps {
   listTargets?: () => Promise<TargetInfoLite[]>;
@@ -99,12 +103,14 @@ async function resumeBrowserSessionInternal(
   deps: ReattachDeps,
   cancellation: BrowserCancellation,
 ): Promise<ReattachResult> {
-  const recoverSession = deps.recoverSession
-    ? (runtimeMeta: BrowserRuntimeMetadata, configMeta: BrowserSessionConfig | undefined) =>
-        cancellation.call(() => deps.recoverSession!(runtimeMeta, configMeta))
-    : (runtimeMeta: BrowserRuntimeMetadata, configMeta: BrowserSessionConfig | undefined) =>
-        resumeBrowserSessionViaNewChrome(runtimeMeta, configMeta, logger, deps, cancellation);
+  const recoverSession = () => {
+    const recover = deps.recoverSession;
+    return recover
+      ? cancellation.call(() => recover(runtime, config))
+      : resumeBrowserSessionViaNewChrome(runtime, config, logger, deps, cancellation);
+  };
   let closeAttachedConnection: (() => Promise<void>) | null = null;
+  let reopenFrozenTab: (() => Promise<ReattachResult>) | undefined;
   const closeAttached = async (): Promise<void> => {
     const close = closeAttachedConnection;
     closeAttachedConnection = null;
@@ -113,7 +119,7 @@ async function resumeBrowserSessionInternal(
 
   if (!runtime.chromePort && !runtime.chromeBrowserWSEndpoint) {
     logger("No running Chrome detected; reopening browser to locate the session.");
-    return recoverSession(runtime, config);
+    return recoverSession();
   }
 
   try {
@@ -134,7 +140,7 @@ async function resumeBrowserSessionInternal(
           logger,
           signal: deps.signal,
         })) as TargetInfoLite[]);
-    const targetList = (await cancellation.call(listTargets)) as TargetInfoLite[];
+    const targetList = await cancellation.call(listTargets);
     const target = pickTarget(targetList, liveRuntime);
     const connection = await cancellation.acquire(
       () =>
@@ -168,146 +174,158 @@ async function resumeBrowserSessionInternal(
     );
     closeAttachedConnection = () => connection.close();
 
-    const client = cancellation.client(connection.client);
-    const { Runtime, DOM, Page } = client;
-    const captureIdentity = async (): Promise<BrowserRecoveryCapture | undefined> => {
-      const targetId = target?.targetId ?? target?.id;
-      if (!targetId || !port) return undefined;
-      const { result } = await withTimeout(
-        Runtime.evaluate({ expression: "location.href", returnByValue: true }),
-        2_000,
-        "Recovery target identity unavailable",
-      );
-      return {
-        host,
-        port,
-        targetId,
-        browserWSEndpoint,
-        conversationId: extractConversationIdFromUrl(
-          typeof result?.value === "string" ? result.value : "",
-        ),
-      };
-    };
-    if (Runtime?.enable) {
-      await Runtime.enable();
-    }
-    if (DOM && typeof DOM.enable === "function") {
-      await DOM.enable();
-    }
-    if (Page && typeof Page.enable === "function") {
-      await Page.enable();
-    }
-
-    const ensureConversationOpen = async () => {
-      const { result } = await Runtime.evaluate({
-        expression: "location.href",
-        returnByValue: true,
-      });
-      const href = typeof result?.value === "string" ? result.value : "";
-      if (href.includes("/c/")) {
-        const currentId = extractConversationIdFromUrl(href);
-        if (!runtime.conversationId || (currentId && currentId === runtime.conversationId)) {
-          return;
-        }
-      }
-      const opened = await openConversationFromSidebarWithRetry(
-        Runtime,
-        {
-          conversationId:
-            runtime.conversationId ?? extractConversationIdFromUrl(runtime.tabUrl ?? ""),
-          preferProjects: true,
-          promptPreview: deps.promptPreview,
-        },
-        15_000,
-      );
-      if (!opened) {
-        throw new Error("Unable to locate prior ChatGPT conversation in sidebar.");
-      }
-      await waitForLocationChange(Runtime, 15_000);
-    };
-
-    const waitForResponse = deps.waitForAssistantResponse ?? waitForAssistantResponse;
-    const captureMarkdown = deps.captureAssistantMarkdown ?? captureAssistantMarkdown;
     const timeoutMs = config?.timeoutMs ?? 120_000;
-    const pingTimeoutMs = Math.min(5_000, Math.max(1_500, Math.floor(timeoutMs * 0.05)));
-    await withTimeout(
-      Runtime.evaluate({ expression: "1+1", returnByValue: true }),
-      pingTimeoutMs,
-      "Reattach target did not respond",
-    );
-    await ensureConversationOpen();
-    const waitForHydration =
-      deps.waitForConversationHydration ?? waitForResumedConversationHydration;
-    const expectedConversationUrl = buildConversationUrl(
-      runtime,
-      resolveBrowserConfig(config ?? {}).url,
-    );
-    await cancellation.call(() =>
-      waitForHydration(Runtime, timeoutMs, logger, {
-        requirePriorTurns: true,
-        requirePromptReady: false,
-        expectedConversationUrl: expectedConversationUrl ?? undefined,
-      }),
-    );
-    const minTurnIndex =
-      (await readPromptPreviewTurnIndex(Runtime, deps.promptPreview)) ??
-      (deps.promptPreview ? null : await readConversationTurnIndex(Runtime, logger));
-    if (config?.researchMode === "deep") {
-      const waitForDeepResearch =
-        deps.waitForDeepResearchCompletion ?? waitForDeepResearchCompletion;
-      const researchResult = await withTimeout(
-        cancellation.call(() =>
-          waitForDeepResearch(Runtime, logger, timeoutMs, minTurnIndex ?? undefined, Page, client, {
-            requireScopedTargetOwner: true,
-          }),
-        ),
-        timeoutMs + 5_000,
-        "Reattach Deep Research response timed out",
-      );
-      const captureTarget = await captureIdentity().catch(() => undefined);
-      await closeAttached();
-      return {
-        answerText: researchResult.text,
-        answerMarkdown: researchResult.text,
-        captureTarget,
+    const expectedUrl = buildConversationUrl(runtime, resolveBrowserConfig(config ?? {}).url);
+    // Target discovery can see the committed URL before the frozen page answers location.href.
+    const discoveredUrl =
+      !expectedUrl &&
+      (runtime.pendingSubmission ||
+        runtime.submittedPromptHash ||
+        (runtime.promptSubmitted && deps.promptPreview?.trim())) &&
+      runtime.chromeTargetId &&
+      runtime.chromeTargetId === (target?.targetId ?? target?.id)
+        ? target?.url
+        : undefined;
+    const recoveryUrl = expectedUrl ?? discoveredUrl;
+    // A second Chrome cannot take ownership of a running manual-login profile.
+    if (
+      (port || browserWSEndpoint) &&
+      recoveryUrl &&
+      isRecoverableChatGptConversationUrl(recoveryUrl) &&
+      isRecoverableChatGptConversationUrl(target?.url) &&
+      extractConversationIdFromUrl(recoveryUrl) ===
+        extractConversationIdFromUrl(target?.url ?? "") &&
+      (!runtime.conversationId ||
+        runtime.conversationId === extractConversationIdFromUrl(recoveryUrl))
+    ) {
+      reopenFrozenTab = async () => {
+        logger("The saved tab stopped responding. Reading the same conversation in a fresh tab.");
+        const fresh = await cancellation.acquire(
+          () =>
+            connectToRemoteChrome(host, port ?? 9222, logger, recoveryUrl, browserWSEndpoint, {
+              approvalWaitMs,
+              fallbackToDefault: false,
+              background: resolveBrowserNoFocus(config),
+            }),
+          (late) => late.close(),
+        );
+        try {
+          return await withRendererWatchdog(fresh.client, timeoutMs, (client, startWait) =>
+            captureResumedAnswer({
+              client,
+              logger,
+              deps,
+              startWait,
+              timeoutMs,
+              expectedUrl: recoveryUrl,
+              requirePromptMatch:
+                !runtime.submittedPromptHash &&
+                !runtime.pendingSubmission &&
+                Boolean(discoveredUrl || deps.promptPreview?.trim()),
+              pendingSubmission: runtime.pendingSubmission,
+              expectedPromptHash: runtime.submittedPromptHash,
+              researchMode: config?.researchMode,
+              hydrationTimeoutMs: timeoutMs,
+            }),
+          );
+        } finally {
+          await fresh.close().catch(() => undefined);
+        }
       };
     }
-    const promptEcho = buildPromptEchoMatcher(deps.promptPreview);
-    const answer = await withTimeout(
-      cancellation.call(() =>
-        waitForResponse(Runtime, timeoutMs, logger, minTurnIndex ?? undefined),
-      ),
-      timeoutMs + 5_000,
-      "Reattach response timed out",
-    );
-    const recovered = await cancellation.call(() =>
-      recoverPromptEcho(Runtime, answer, promptEcho, logger, minTurnIndex, timeoutMs),
-    );
-    const markdown =
-      (await withTimeout(
-        cancellation.call(() => captureMarkdown(Runtime, recovered.meta, logger)),
-        15_000,
-        "Reattach markdown capture timed out",
-      )) ?? recovered.text;
-    const aligned = alignPromptEchoMarkdown(recovered.text, markdown, promptEcho, logger);
+    const result = await withRendererWatchdog(
+      connection.client,
+      45_000,
+      async (client, startWait) => {
+        const { Runtime, DOM, Page } = client;
+        const captureIdentity = async (): Promise<BrowserRecoveryCapture | undefined> => {
+          const targetId = target?.targetId ?? target?.id;
+          if (!targetId || !port) return undefined;
+          const { result } = await withTimeout(
+            Runtime.evaluate({ expression: "location.href", returnByValue: true }),
+            2_000,
+            "Recovery target identity unavailable",
+          );
+          return {
+            host,
+            port,
+            targetId,
+            browserWSEndpoint,
+            conversationId: extractConversationIdFromUrl(
+              typeof result?.value === "string" ? result.value : "",
+            ),
+          };
+        };
+        const pingTimeoutMs = Math.min(5_000, Math.max(1_500, Math.floor(timeoutMs * 0.05)));
+        // Ping first: on a frozen tab the enable calls below never settle.
+        await withTimeout(
+          Runtime.evaluate({ expression: "1+1", returnByValue: true }),
+          pingTimeoutMs,
+          "Reattach target did not respond",
+        );
+        if (Runtime?.enable) {
+          await Runtime.enable();
+        }
+        if (DOM && typeof DOM.enable === "function") {
+          await DOM.enable();
+        }
+        if (Page && typeof Page.enable === "function") {
+          await Page.enable();
+        }
 
-    const captureTarget = await captureIdentity().catch(() => undefined);
+        const { result } = await Runtime.evaluate({
+          expression: "location.href",
+          returnByValue: true,
+        });
+        const href = typeof result?.value === "string" ? result.value : "";
+        if (
+          !href.includes("/c/") ||
+          (runtime.conversationId && extractConversationIdFromUrl(href) !== runtime.conversationId)
+        ) {
+          await reopenFromSidebar(Runtime, runtime, deps.promptPreview, true);
+        }
+        const response = await captureResumedAnswer({
+          client,
+          logger,
+          deps,
+          startWait,
+          timeoutMs,
+          expectedUrl,
+          pendingSubmission: runtime.pendingSubmission,
+          expectedPromptHash: runtime.submittedPromptHash,
+          researchMode: config?.researchMode,
+          hydrationTimeoutMs: timeoutMs,
+        });
+        startWait(2_000);
+        const captureTarget = await captureIdentity().catch(() => undefined);
+        return { ...response, captureTarget };
+      },
+    );
     await closeAttached();
-    return {
-      answerText: aligned.answerText,
-      answerMarkdown: aligned.answerMarkdown,
-      captureTarget,
-    };
+    return result;
   } catch (error) {
     await closeAttached();
     if (deps.signal?.aborted || error instanceof BrowserRunCancelledError) {
       throw new BrowserRunCancelledError();
     }
+    if (
+      error instanceof BrowserAutomationError &&
+      error.details?.code === "recovery-turn-mismatch"
+    ) {
+      throw error;
+    }
     const message = error instanceof Error ? error.message : String(error);
+    if (
+      reopenFrozenTab &&
+      (message === "Reattach target did not respond" ||
+        (error instanceof BrowserAutomationError && error.details?.rendererUnresponsive))
+    ) {
+      return reopenFrozenTab();
+    }
     logger(
       `Existing Chrome reattach failed (${message}); reopening browser to locate the session.`,
     );
-    return recoverSession(runtime, config);
+    return recoverSession();
   }
 }
 
@@ -432,129 +450,225 @@ async function resumeBrowserSessionViaNewChrome(
       await cleanupProfile();
     }
   };
-  const client = cancellation.client(rawClient);
-  const { Network, Page, Runtime, DOM, Target } = client;
   try {
-    if (Runtime?.enable) {
-      await Runtime.enable();
-    }
-    if (DOM && typeof DOM.enable === "function") {
-      await DOM.enable();
-    }
-    if (!resolved.headless && resolved.hideWindow) {
-      await positionChromeWindowOffscreen(client, userDataDir, logger);
-    } else if (!resolved.headless) {
-      await positionChromeWindowOnscreen(client, userDataDir, logger);
-    }
-    let appliedCookies = 0;
-    if (shouldSyncBrowserCookies(resolved, { manualLogin })) {
-      if (!resolved.inlineCookies) {
-        logger(CHROME_COOKIE_SYNC_WARNING);
+    const setupMs = 120_000 + 2 * resolved.inputTimeoutMs + (resolved.cookieSyncWaitMs ?? 0);
+    return await withRendererWatchdog(rawClient, setupMs, async (client, startWait) => {
+      const { Network, Page, Runtime, DOM, Target } = client;
+      if (Runtime?.enable) {
+        await Runtime.enable();
       }
-      const sync = deps.syncCookies ?? syncCookies;
-      appliedCookies = await sync(Network, resolved.url, resolved.chromeProfile, logger, {
-        allowErrors: resolved.allowCookieErrors,
-        filterNames: resolved.cookieNames ?? undefined,
-        inlineCookies: resolved.inlineCookies ?? undefined,
-        cookiePath: resolved.chromeCookiePath ?? undefined,
-        waitMs: resolved.cookieSyncWaitMs ?? 0,
+      if (DOM && typeof DOM.enable === "function") {
+        await DOM.enable();
+      }
+      if (!resolved.headless && resolved.hideWindow) {
+        await positionChromeWindowOffscreen(client, userDataDir, logger);
+      } else if (!resolved.headless) {
+        await positionChromeWindowOnscreen(client, userDataDir, logger);
+      }
+      let appliedCookies = 0;
+      if (shouldSyncBrowserCookies(resolved, { manualLogin })) {
+        if (!resolved.inlineCookies) {
+          logger(CHROME_COOKIE_SYNC_WARNING);
+        }
+        const sync = deps.syncCookies ?? syncCookies;
+        appliedCookies = await sync(Network, resolved.url, resolved.chromeProfile, logger, {
+          allowErrors: resolved.allowCookieErrors,
+          filterNames: resolved.cookieNames ?? undefined,
+          inlineCookies: resolved.inlineCookies ?? undefined,
+          cookiePath: resolved.chromeCookiePath ?? undefined,
+          waitMs: resolved.cookieSyncWaitMs ?? 0,
+        });
+      }
+
+      await clearStaleChatGptConversationCookies(Network, Target, logger, {
+        preserveConversationIds: [
+          runtime.conversationId,
+          extractConversationIdFromUrl(runtime.tabUrl ?? ""),
+          extractConversationIdFromUrl(resolved.url),
+        ],
       });
-    }
 
-    await clearStaleChatGptConversationCookies(Network, Target, logger, {
-      preserveConversationIds: [
-        runtime.conversationId,
-        extractConversationIdFromUrl(runtime.tabUrl ?? ""),
-        extractConversationIdFromUrl(resolved.url),
-      ],
-    });
-
-    await navigateToChatGPT(Page, Runtime, CHATGPT_URL, logger);
-    await ensureNotBlocked(Runtime, resolved.headless, logger);
-    await ensureLoggedIn(Runtime, logger, { appliedCookies });
-    if (resolved.url !== CHATGPT_URL) {
-      await navigateToChatGPT(Page, Runtime, resolved.url, logger);
+      await navigateToChatGPT(Page, Runtime, CHATGPT_URL, logger);
       await ensureNotBlocked(Runtime, resolved.headless, logger);
-    }
-    await ensurePromptReady(Runtime, resolved.inputTimeoutMs, logger);
-
-    const conversationUrl = buildConversationUrl(runtime, resolved.url);
-    if (conversationUrl) {
-      logger(`Reopening conversation at ${conversationUrl}`);
-      await navigateToChatGPT(Page, Runtime, conversationUrl, logger);
-      await ensureNotBlocked(Runtime, resolved.headless, logger);
-      await ensurePromptReady(Runtime, resolved.inputTimeoutMs, logger);
-    } else {
-      const opened = await openConversationFromSidebarWithRetry(
-        Runtime,
-        {
-          conversationId:
-            runtime.conversationId ?? extractConversationIdFromUrl(runtime.tabUrl ?? ""),
-          preferProjects:
-            resolved.url !== CHATGPT_URL ||
-            Boolean(
-              runtime.tabUrl &&
-              (/\/g\//.test(runtime.tabUrl) || runtime.tabUrl.includes("/project")),
-            ),
-          promptPreview: deps.promptPreview,
-        },
-        15_000,
-      );
-      if (!opened) {
-        throw new Error("Unable to locate prior ChatGPT conversation in sidebar.");
+      await ensureLoggedIn(Runtime, logger, { appliedCookies });
+      if (resolved.url !== CHATGPT_URL) {
+        await navigateToChatGPT(Page, Runtime, resolved.url, logger);
+        await ensureNotBlocked(Runtime, resolved.headless, logger);
       }
-      await waitForLocationChange(Runtime, 15_000);
-    }
+      await ensurePromptReady(Runtime, resolved.inputTimeoutMs, logger);
 
-    const waitForHydration =
-      deps.waitForConversationHydration ?? waitForResumedConversationHydration;
-    await cancellation.call(() =>
-      waitForHydration(Runtime, resolved.inputTimeoutMs, logger, {
-        requirePriorTurns: true,
-        requirePromptReady: false,
-        expectedConversationUrl: conversationUrl ?? undefined,
-      }),
-    );
-    const waitForResponse = deps.waitForAssistantResponse ?? waitForAssistantResponse;
-    const captureMarkdown = deps.captureAssistantMarkdown ?? captureAssistantMarkdown;
-    const timeoutMs = resolved.timeoutMs ?? 120_000;
-    const minTurnIndex =
-      (await readPromptPreviewTurnIndex(Runtime, deps.promptPreview)) ??
-      (deps.promptPreview ? null : await readConversationTurnIndex(Runtime, logger));
-    if (resolved.researchMode === "deep") {
-      const waitForDeepResearch =
-        deps.waitForDeepResearchCompletion ?? waitForDeepResearchCompletion;
-      const researchResult = await cancellation.call(() =>
-        waitForDeepResearch(Runtime, logger, timeoutMs, minTurnIndex ?? undefined, Page, client, {
-          requireScopedTargetOwner: true,
-        }),
-      );
-      return {
-        answerText: researchResult.text,
-        answerMarkdown: researchResult.text,
-      };
-    }
-    const promptEcho = buildPromptEchoMatcher(deps.promptPreview);
-    const answer = await cancellation.call(() =>
-      waitForResponse(Runtime, timeoutMs, logger, minTurnIndex ?? undefined),
-    );
-    const recovered = await cancellation.call(() =>
-      recoverPromptEcho(Runtime, answer, promptEcho, logger, minTurnIndex, timeoutMs),
-    );
-    const markdown =
-      (await cancellation.call(() => captureMarkdown(Runtime, recovered.meta, logger))) ??
-      recovered.text;
-    const aligned = alignPromptEchoMarkdown(recovered.text, markdown, promptEcho, logger);
+      const conversationUrl = buildConversationUrl(runtime, resolved.url);
+      if (conversationUrl) {
+        logger(`Reopening conversation at ${conversationUrl}`);
+        await navigateToChatGPT(Page, Runtime, conversationUrl, logger);
+        await ensureNotBlocked(Runtime, resolved.headless, logger);
+        await ensurePromptReady(Runtime, resolved.inputTimeoutMs, logger);
+      } else {
+        const preferProjects =
+          resolved.url !== CHATGPT_URL ||
+          Boolean(
+            runtime.tabUrl &&
+            (runtime.tabUrl.includes("/g/") || runtime.tabUrl.includes("/project")),
+          );
+        await reopenFromSidebar(Runtime, runtime, deps.promptPreview, preferProjects);
+      }
 
-    return { answerText: aligned.answerText, answerMarkdown: aligned.answerMarkdown };
+      return await captureResumedAnswer({
+        client,
+        logger,
+        deps,
+        startWait,
+        expectedUrl: conversationUrl,
+        pendingSubmission: runtime.pendingSubmission,
+        expectedPromptHash: runtime.submittedPromptHash,
+        researchMode: resolved.researchMode,
+        timeoutMs: resolved.timeoutMs ?? 120_000,
+        hydrationTimeoutMs: resolved.inputTimeoutMs,
+      });
+    });
   } finally {
     await withoutBrowserCancellation(cleanup);
   }
 }
 
+async function reopenFromSidebar(
+  runtime: ChromeClient["Runtime"],
+  metadata: BrowserRuntimeMetadata,
+  promptPreview: string | undefined,
+  preferProjects: boolean,
+): Promise<void> {
+  const opened = await openConversationFromSidebarWithRetry(
+    runtime,
+    {
+      conversationId:
+        metadata.conversationId ?? extractConversationIdFromUrl(metadata.tabUrl ?? ""),
+      preferProjects,
+      promptPreview,
+    },
+    15_000,
+  );
+  if (!opened) throw new Error("Unable to locate prior ChatGPT conversation in sidebar.");
+  await waitForLocationChange(runtime, 15_000);
+}
+
+async function captureResumedAnswer({
+  client,
+  logger,
+  deps,
+  startWait,
+  expectedUrl,
+  researchMode,
+  timeoutMs,
+  hydrationTimeoutMs,
+  requirePromptMatch,
+  expectedPromptHash,
+  pendingSubmission,
+}: {
+  client: ChromeClient;
+  logger: BrowserLogger;
+  deps: ReattachDeps;
+  startWait: StartRendererWait;
+  expectedUrl: string | null;
+  researchMode: BrowserSessionConfig["researchMode"];
+  timeoutMs: number;
+  hydrationTimeoutMs: number;
+  requirePromptMatch?: boolean;
+  expectedPromptHash?: string | null;
+  pendingSubmission?: BrowserRuntimeMetadata["pendingSubmission"];
+}): Promise<ReattachResult> {
+  const { Runtime, Page } = client;
+  const waitForHydration = deps.waitForConversationHydration ?? waitForResumedConversationHydration;
+  startWait(hydrationTimeoutMs);
+  await waitForHydration(Runtime, hydrationTimeoutMs, logger, {
+    requirePriorTurns: true,
+    requirePromptReady: false,
+    expectedConversationUrl: expectedUrl ?? undefined,
+  });
+  startWait(timeoutMs);
+  const verifyTurn = async () => {
+    const turn = await readSubmittedPromptTurn(
+      Runtime,
+      [],
+      Math.min(timeoutMs, 5_000),
+      Boolean(pendingSubmission),
+    );
+    if (turn?.index === undefined) {
+      throw new Error("Could not read the latest ChatGPT turn during recovery.");
+    }
+    if (
+      (expectedPromptHash && turn.fingerprint !== expectedPromptHash) ||
+      (pendingSubmission &&
+        (turn.promptHash !== pendingSubmission.promptHash ||
+          (pendingSubmission.previousUserId
+            ? turn.previousUserId !== pendingSubmission.previousUserId
+            : turn.index !== pendingSubmission.minTurnIndex)))
+    ) {
+      // The capture API reads the latest reply. A different browser cannot fix a turn mismatch.
+      throw new BrowserAutomationError(
+        "The latest user message does not match the submitted prompt. Check the saved conversation in Chrome before sending anything again.",
+        { stage: "resume-conversation", code: "recovery-turn-mismatch" },
+      );
+    }
+    return turn.index;
+  };
+  const verifyAfterCapture = async () => {
+    if (!expectedPromptHash && !pendingSubmission) return;
+    startWait(15_000);
+    await verifyTurn();
+  };
+  let minTurnIndex: number | null;
+  if (expectedPromptHash || pendingSubmission) {
+    minTurnIndex = await verifyTurn();
+  } else {
+    minTurnIndex = deps.promptPreview
+      ? await readPromptPreviewTurnIndex(Runtime, deps.promptPreview, requirePromptMatch)
+      : await readConversationTurnIndex(Runtime, logger);
+  }
+  if (requirePromptMatch && (!deps.promptPreview?.trim() || minTurnIndex === null)) {
+    throw new Error("The recovered conversation does not contain the submitted prompt.");
+  }
+
+  startWait(timeoutMs);
+  if (researchMode === "deep") {
+    const waitForResearch = deps.waitForDeepResearchCompletion ?? waitForDeepResearchCompletion;
+    const { text } = await waitForResearch(
+      Runtime,
+      logger,
+      timeoutMs,
+      minTurnIndex ?? undefined,
+      Page,
+      client,
+      {
+        requireScopedTargetOwner: true,
+      },
+    );
+    await verifyAfterCapture();
+    return { answerText: text, answerMarkdown: text };
+  }
+
+  const promptEcho = buildPromptEchoMatcher(deps.promptPreview);
+  const waitForResponse = deps.waitForAssistantResponse ?? waitForAssistantResponse;
+  const answer = await waitForResponse(Runtime, timeoutMs, logger, minTurnIndex ?? undefined);
+  startWait(15_000);
+  const recovered = await recoverPromptEcho(
+    Runtime,
+    answer,
+    promptEcho,
+    logger,
+    minTurnIndex,
+    timeoutMs,
+  );
+  const captureMarkdown = deps.captureAssistantMarkdown ?? captureAssistantMarkdown;
+  startWait(15_000);
+  const markdown = await captureMarkdown(Runtime, recovered.meta, logger);
+  await verifyAfterCapture();
+  return alignPromptEchoMarkdown(recovered.text, markdown ?? recovered.text, promptEcho, logger);
+}
+
 async function readPromptPreviewTurnIndex(
   Runtime: ChromeClient["Runtime"],
   promptPreview?: string | null,
+  requireLatest = false,
 ): Promise<number | null> {
   const preview = promptPreview?.trim();
   if (!preview) {
@@ -571,8 +685,9 @@ async function readPromptPreviewTurnIndex(
         const attr = (node.getAttribute('data-message-author-role') || (node.getAttribute?.('data-content-search-unit-key') || node.getAttribute?.('data-chatgpt-search-unit-key'))?.split(':').at(-1) || node.getAttribute('data-turn') || node.dataset?.turn || '').toLowerCase();
         const isUser = attr === 'user' || Boolean(node.querySelector(':is([data-message-author-role="user"], [data-content-search-unit-key$=":user"], [data-chatgpt-search-unit-key$=":user"])'));
         if (!isUser) continue;
+        if (${requireLatest}) matched = null;
         const text = normalize(node.innerText || node.textContent || '');
-        if (text.length > 0 && (text.includes(needle) || needle.includes(text.slice(0, needle.length)))) {
+        if (text.length > 0 && (text.includes(needle) || (!${requireLatest} && needle.includes(text.slice(0, needle.length))))) {
           matched = index;
         }
       }

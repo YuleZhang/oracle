@@ -41,6 +41,34 @@ describe("OpenRouter helpers", () => {
     expect(config.pricing?.outputPerToken).toBeCloseTo(0.000003, 12);
   });
 
+  it.each(["claude-haiku-5-5", "anthropic/claude-haiku-5.5"])(
+    "keeps the spend guard and tier for %s on OpenRouter",
+    async (model) => {
+      const id = "anthropic/claude-haiku-5.5";
+      const config = await resolveModelConfig(model, {
+        openRouterApiKey: "synthetic-haiku",
+        fetcher: async () =>
+          Response.json({
+            data: [
+              {
+                id,
+                context_length: 1_000_000,
+                pricing: { prompt: "0.0000001", completion: "0.0000005" },
+              },
+            ],
+          }),
+      });
+      expect(config).toMatchObject({
+        apiModel: id,
+        inputLimit: 100_000,
+        pricing: {
+          cachedInputPerToken: 0.01 / 1_000_000,
+          longContext: { aboveInputTokens: 100_000, multiplier: 5 },
+        },
+      });
+    },
+  );
+
   it("hydrates pricing from OpenRouter string per-token values", async () => {
     resetOpenRouterCatalogCacheForTest();
     const fetcher = vi.fn().mockResolvedValue({
@@ -126,6 +154,27 @@ describe("OpenRouter helpers", () => {
     const grokId = grok.apiModel ?? grok.model;
     expect(grokId.includes("/")).toBe(false);
     expect(grokId.startsWith("grok-4")).toBe(true);
+  });
+
+  it("only applies a provider prefix when the catalog request succeeded", async () => {
+    const known = await resolveModelConfig("gpt-5.1");
+    const empty = await resolveModelConfig("gpt-5.1", {
+      openRouterApiKey: "empty-catalog",
+      fetcher: async () => Response.json({ data: [] }),
+    });
+    expect(empty).toMatchObject({
+      ...known,
+      apiModel: "openai/gpt-5.1",
+      openRouterId: "openai/gpt-5.1",
+    });
+    const failed = await resolveModelConfig("gpt-5.1", {
+      openRouterApiKey: "unavailable-catalog",
+      fetcher: async () => new Response(null, { status: 503 }),
+    });
+    expect(failed).toMatchObject(known);
+    expect(failed.openRouterId).toBeUndefined();
+    expect(failed.apiModel).toBeUndefined();
+    expect(known.openRouterId).toBeUndefined();
   });
 
   it("caps OpenRouter catalog cache size", async () => {
