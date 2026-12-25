@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.28.1-yule.1 - 2026-12-25
+
+Personal fork prerelease for installing and validating the conversation bridge from PR #1.
+
 - Serve: read and reply to ChatGPT conversations over the existing bridge, restore missing history in dedicated pages, and retain tab ownership across requests. `oracle conversation <url> --close` finishes a task without closing borrowed pages; `--generate-image` saves completed images. Follow-ups and cleanup verify current-turn completion, with decoded-image/export evidence and saved-file checks for image tasks. Code-block replies use consistent text normalization for completion comparisons. Normalized conversation URL aliases share the same lock; conflicts cancel the run. Retained checks preserve code indentation, latest-turn text and image identity, and use host-recorded Chrome endpoints. Image replies verify the submitted turn and full saved-image set before transfer. Session output writes require a verified submitted turn, remote live polling tracks actual progress, and cleanup rechecks completion after preparing the Chrome window. Attach-running recovery refreshes restarted Chrome endpoints, and live completion waits for the latest session fingerprint.
 - Browser: recover from a frozen ChatGPT tab during answers and Deep Research. Reattach to the saved conversation without sending the prompt again. Thanks @CandyButcher27 (#700).
 - Browser: find GPT-6 under Older models and verify its Power slider. Prefer the exact model over Latest and recognize Light on the six-position Power slider. Thanks @postoso (#659) and @alexph-dev (#647).
