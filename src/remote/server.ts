@@ -205,15 +205,15 @@ export async function createRemoteServer(
       readOptions?: Parameters<typeof readChatGptConversation>[3],
       trustedEndpoint?: Parameters<typeof readChatGptConversation>[1],
     ) => {
-      if (trustedEndpoint?.port) {
-        return readChatGptConversation(url, trustedEndpoint, preferredTargetId, readOptions);
-      }
       if (hostBrowserConfig.attachRunning) {
         const endpoint = await resolveAttachRunningConnection(
           hostBrowserConfig,
           logger as BrowserLogger,
         );
         return readChatGptConversation(url, endpoint, preferredTargetId, readOptions);
+      }
+      if (trustedEndpoint?.port) {
+        return readChatGptConversation(url, trustedEndpoint, preferredTargetId, readOptions);
       }
       const endpoint = hostBrowserConfig.remoteChrome ?? {
         host: "127.0.0.1",

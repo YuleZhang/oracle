@@ -421,7 +421,7 @@ Image-only replies require decoded webpage images, a current-turn export action,
 
 Image replies through `oracle conversation` also validate the submitted user turn, exact target, completed image signature and full saved-image set before returning artifacts. If the shared image capture finishes early or saves only part of the result, the command fails and preserves the page. Inspect it with `oracle conversation <url> --json`, then save the completed images with `--generate-image`; do not repeat the generation prompt automatically.
 
-Retained state records the latest assistant turn separately from multi-turn transcripts, including the captured image signature. Changed image replies require an explicit read before another send. Known retained Chrome endpoints are reused from host-owned runtime metadata, including temporary cookie-sync profiles; recovering those temporary instances after a host restart still requires configuring their live endpoint.
+Retained state records the latest assistant turn separately from multi-turn transcripts, including the captured image signature. Changed image replies require an explicit read before another send. Known retained Chrome endpoints are reused from host-owned runtime metadata, including temporary cookie-sync profiles; configured attach-running hosts rediscover the current endpoint after Chrome restarts. Recovering temporary instances after a host restart still requires configuring their live endpoint.
 
 Remote session `--live` polls through temporary busy responses and resets its stall timer when answer content changes. With `--write-output`, it writes only after verifying that the completed answer belongs to the session's submitted user turn.
 

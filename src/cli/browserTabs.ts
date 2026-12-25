@@ -491,13 +491,22 @@ export async function liveTailSessionBrowserOutput(
         );
       }
       if (observed.state === "completed") {
-        const fingerprint = meta.browser?.runtime?.submittedPromptHash;
+        const latestMeta = await sessionStore.readSession(sessionId);
+        const fingerprint = latestMeta?.browser?.runtime?.submittedPromptHash;
+        if (typeof fingerprint !== "string" && Date.now() - unchangedSince < stallThresholdMs) {
+          await new Promise((resolve) => setTimeout(resolve, LIVE_POLL_MS));
+          continue;
+        }
         if (typeof fingerprint !== "string" || !harvestMatchesSessionPrompt(observed, fingerprint))
           throw new Error(
             "Completed webpage response does not match this session; inspect oracle conversation <url> instead.",
           );
         if (options.writeOutputPath)
-          await maybeWriteHarvestOutput(options.writeOutputPath, meta.cwd ?? process.cwd(), text);
+          await maybeWriteHarvestOutput(
+            options.writeOutputPath,
+            latestMeta?.cwd ?? process.cwd(),
+            text,
+          );
         console.log(`state=completed\n${text}`);
         return observed;
       }

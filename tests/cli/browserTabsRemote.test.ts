@@ -194,7 +194,53 @@ test("live polling reports a stalled answer only after its content stops changin
 });
 
 test("live polling rejects a completed response belonging to a different session turn", async () => {
+  state.hash = "wrong-hash";
   await expect(liveTailSessionBrowserOutput("test")).rejects.toThrow("session");
+});
+
+test.each([1, 2])(
+  "live polling uses the fingerprint persisted by completed read %s",
+  async (persistAt) => {
+    vi.useFakeTimers();
+    const original = await executeConversation("https://chatgpt.com/c/remote-task");
+    const write = vi.spyOn(fs, "writeFile").mockResolvedValue();
+    let reads = 0;
+    vi.mocked(executeConversation).mockImplementation(async () => {
+      if (++reads === persistAt) state.hash = browserPromptFingerprint("question", "user-id");
+      return original;
+    });
+    try {
+      const pending = liveTailSessionBrowserOutput("test", {
+        stallThresholdMs: 3000,
+        writeOutputPath: "review.md",
+      });
+      const assertion = expect(pending).resolves.toMatchObject({ state: "completed" });
+      await vi.runAllTimersAsync();
+      await assertion;
+      expect(write).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining("review.md"),
+        "answer",
+        "utf8",
+      );
+      expect(reads).toBe(persistAt);
+    } finally {
+      write.mockRestore();
+      vi.useRealTimers();
+    }
+  },
+);
+
+test("live polling bounds the wait for a missing submitted fingerprint", async () => {
+  vi.useFakeTimers();
+  try {
+    const pending = liveTailSessionBrowserOutput("test", { stallThresholdMs: 3000 });
+    const assertion = expect(pending).rejects.toThrow("session");
+    await vi.runAllTimersAsync();
+    await assertion;
+    expect(executeConversation).toHaveBeenCalledTimes(3);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test("live polling does not retry authentication failures", async () => {
