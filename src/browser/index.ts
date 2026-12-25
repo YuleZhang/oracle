@@ -67,6 +67,8 @@ import { ensureThinkingTime } from "./actions/thinkingTime.js";
 import {
   isGeneratedImageAssistantAnswer,
   throwIfAssistantUiError,
+  assertRetainedConversationUrl,
+  assertRetainedConversationReady,
 } from "./actions/assistantResponse.js";
 import {
   finalizeProviderNativeCapture,
@@ -2946,6 +2948,9 @@ async function runRemoteBrowserMode(
         (attached) => attached.client.close(),
       );
       client = cancellation.client(attached.client);
+      if (options.reuseConversationTab && attached.targetId !== tabRef) {
+        throw new Error("Retained Chrome target is missing; refusing to select another tab.");
+      }
       remoteTargetId = attached.targetId ?? null;
       lastUrl = attached.tab.url || lastUrl;
       attachedExistingTab = true;
@@ -3025,7 +3030,10 @@ async function runRemoteBrowserMode(
       ],
     });
 
-    if (config.resumeConversationUrl) {
+    if (options.reuseConversationTab) {
+      await assertRetainedConversationUrl(Runtime, config.resumeConversationUrl ?? "");
+      logger("Reusing retained conversation tab without navigation.");
+    } else if (config.resumeConversationUrl) {
       await navigateToChatGPT(Page, Runtime, config.resumeConversationUrl, logger);
     } else if (!attachedExistingTab) {
       await navigateToChatGPT(Page, Runtime, config.url, logger);
@@ -3120,7 +3128,15 @@ async function runRemoteBrowserMode(
         },
       );
     }
+    let retainedPreviousAnswer = options.reuseConversationTab?.previousAnswerText;
     const submitOnce = async (prompt: string, submissionAttachments: BrowserAttachment[]) => {
+      if (retainedPreviousAnswer !== undefined) {
+        await assertRetainedConversationReady(
+          Runtime,
+          config.resumeConversationUrl ?? "",
+          retainedPreviousAnswer,
+        );
+      }
       await claimBrowserTarget(Runtime, targetClaimId);
       const baselineSnapshot = await readAssistantSnapshot(Runtime).catch(() => null);
       const baselineAssistantText =
@@ -3596,6 +3612,7 @@ async function runRemoteBrowserMode(
           turnAnswerMarkdown = bestText;
         }
       }
+      if (options.reuseConversationTab) retainedPreviousAnswer = turnAnswerText;
       answerMessageId = turnAnswer.meta.messageId ?? undefined;
       return {
         label,

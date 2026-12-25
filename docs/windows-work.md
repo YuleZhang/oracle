@@ -14,6 +14,8 @@ Read this file whenever you're working from Windows and add new findings so the 
 
 Future Windows gotchas belong here. Update this doc when you learn something new.
 
+- The service retains ChatGPT task pages by default. Linux can read via `oracle conversation <url>` and reply via `oracle conversation <url> -p <text>` over the existing bridge tunnel; no separate 9223 tunnel is needed. Upgrade both endpoints and remove `--reuse-conversation-tabs` from the service command. After restart, the service matches open pages by conversation ID in its configured profile. Keep one page per task open; do not navigate a page while Oracle captures it. A verified read permits an explicit reply after an ambiguous failure but never resubmits the uncertain prompt.
+
 - Chinese ChatGPT can announce `回答已完成` and place localized copy controls outside the search unit inside a `data-talvt-turn-state` wrapper. Completion and Markdown capture must scope those controls to the current assistant exchange. Keep user-message and code-block exclusions in the shared selector too: Deep Research queries it directly without the ordinary turn-action locator's guards.
 
 - Run focused Vitest suites with `node node_modules/vitest/vitest.mjs run ...` if the package-manager command cannot resolve the Windows executable shim in an automation environment.

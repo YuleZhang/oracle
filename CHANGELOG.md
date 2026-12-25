@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Serve: retain ChatGPT conversation pages and reuse them by URL across reads, replies, and service restarts. `oracle conversation <url>` reads history over the existing bridge; add `-p` to reply. Session harvest/live reads use the same bridge, with completion checks and same-conversation exclusion before follow-ups.
 - Refresh compatible cookie, rendering, OpenAI, Chrome protocol, lint, and test dependencies while retaining the Gemini API version and Node 24 runtime floor.
 
 ## 0.23.1 - 2026-11-15

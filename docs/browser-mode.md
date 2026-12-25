@@ -399,6 +399,22 @@ oracle serve --host 127.0.0.1 --browser-attach-running --remote-chrome 127.0.0.1
 
 These are **host settings**: `browser.attachRunning`, `browser.remoteChrome`, and `browser.approvalWaitMs` in the service host configuration also apply. Explicit flags override configuration; `ORACLE_BROWSER_APPROVAL_WAIT` overrides the configured wait unless the flag is supplied. Attach-running mode (or a standalone `--remote-chrome` endpoint for classic DevTools HTTP) skips cookie extraction and manual-login Chrome startup. Each run uses the selected browser; service shutdown leaves that browser running. With no attachment settings, the existing dedicated manual-login default remains. Clients cannot override the host endpoint, attach mode, or approval wait. Add `--max-concurrent-runs 2 --max-queued-runs 8` to opt into bounded admission.
 
+The bridge retains ChatGPT conversation pages by default. Use the same bridge connection for reads and replies:
+
+```bash
+oracle conversation 'https://chatgpt.com/c/<conversation-id>'
+oracle conversation 'https://chatgpt.com/c/<conversation-id>' --json
+oracle conversation 'https://chatgpt.com/c/<conversation-id>' -p 'Follow-up question'
+```
+
+An omitted prompt reads the rendered conversation history and reports `completionVerified`; it never sends a message. Reads and replies both use `/runs` through the configured `browser.remoteHost` and token. No separate DevTools tunnel is needed. `oracle session <id> --harvest` and `--live` also use this bridge when configured. A verified read does not establish that an ambiguous prior send succeeded; match the recorded submitted user turn before treating it as that session's answer. History is limited to messages rendered by the webpage, which can omit older turns in long conversations.
+
+New tasks use the normal `oracle --engine browser --chatgpt-url <project-url> -p <question>` command. Save each task's resulting conversation URL or Oracle session ID. `oracle --followup <sessionId>` and `oracle conversation <url> -p <question>` reconnect to that conversation's existing page without navigation. Different projects and conversation IDs remain separate; a project URL alone does not identify an existing task. After a service restart, Oracle finds an open matching page by conversation ID instead of relying on its old in-memory registry.
+
+Conversation requests are exclusive even with concurrent admission. Before sending, Oracle requires the previous answer to be complete, unchanged from its captured text, and the latest turn. A changed answer, active generation, missing target, or ambiguous failed run stops follow-ups. Read the original conversation to inspect and recapture it; a verified complete read enables a later explicit reply. No prompt is automatically retried.
+
+Keep the task pages open. This is one retained page per conversation, not a scheduler that switches one physical tab between generating conversations. Capturing still depends on the current DOM, so navigating a page during capture is unsupported. Image-only answers without comparable text cannot pass the follow-up guard. This guard does not replace completion validation or unique end markers in automated reviews. Upgrade both bridge endpoints together; `--reuse-conversation-tabs` is no longer a service option.
+
 Prefer to keep Chrome entirely on the remote Mac (no DevTools tunneling, no manual cookie shuffling)? Use the built-in service:
 
 1. **Start the host**

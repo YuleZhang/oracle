@@ -347,6 +347,7 @@ const docsCheckRequested = docsArgIndex >= 0 && routingCliArgs[docsArgIndex + 1]
 const suppressIntro =
   doctorJsonRequested ||
   docsCheckRequested ||
+  (routingCliArgs.includes("conversation") && routingCliArgs.includes("--json")) ||
   (routingCliArgs[0] === "bridge" &&
     (routingCliArgs[1] === "codex-config" || routingCliArgs[1] === "claude-config"));
 
@@ -1054,6 +1055,31 @@ program
         commandOptions.browserCookieSync || programOptions.browserCookieSync,
       ),
     });
+  });
+
+program
+  .command("conversation <url>")
+  .description(
+    "Read an existing ChatGPT conversation through the bridge, or reply in the same tab.",
+  )
+  .option("-p, --prompt <text>", "Reply to this conversation; omit to read without sending.")
+  .option("--json", "Print the structured conversation snapshot or reply.")
+  .action(async (url: string, options: { prompt?: string; json?: boolean }) => {
+    const { executeConversation } = await import("../src/cli/conversation.js");
+    const rootOptions = program.opts<CliOptions>();
+    const result = await executeConversation(url, {
+      prompt: options.prompt ?? rootOptions.prompt,
+      remoteHost: rootOptions.remoteHost,
+      remoteToken: rootOptions.remoteToken,
+    });
+    if (options.json) console.log(JSON.stringify(result, null, 2));
+    else if (result.conversation) {
+      console.log(
+        `Conversation: ${result.conversation.url}\nCompletion verified: ${result.conversation.completionVerified}\nHistory: rendered page content`,
+      );
+      for (const message of result.conversation.messages)
+        console.log(`\n${message.role}:\n${message.text}`);
+    } else console.log(result.answerMarkdown || result.answerText);
   });
 
 const projectSourcesCommand = program

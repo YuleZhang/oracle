@@ -29,6 +29,7 @@ import {
 import { buildClickDispatcher } from "./domEvents.js";
 import { buildReadCompletionAnnouncementExpression } from "./completionAnnouncement.js";
 import { BrowserAutomationError } from "../../oracle/errors.js";
+import { extractStableConversationIdFromUrl } from "../conversationUrl.js";
 import { throwChatGptUiWarningIfPresent } from "../uiWarnings.js";
 
 const ASSISTANT_POLL_TIMEOUT_ERROR = "assistant-response-watchdog-timeout";
@@ -736,6 +737,79 @@ async function terminateRuntimeExecution(Runtime: ChromeClient["Runtime"]): Prom
     await Runtime.terminateExecution();
   } catch {
     // ignore termination failures
+  }
+}
+
+export async function assertRetainedConversationUrl(
+  Runtime: ChromeClient["Runtime"],
+  expectedUrl: string,
+): Promise<string> {
+  const expectedId = extractStableConversationIdFromUrl(expectedUrl);
+  const { result } = await Runtime.evaluate({ expression: "location.href", returnByValue: true });
+  let actual: URL | undefined;
+  try {
+    actual = new URL(String(result?.value));
+  } catch {
+    /* refuse below */
+  }
+  if (
+    !expectedId ||
+    actual?.protocol !== "https:" ||
+    !["chatgpt.com", "chat.openai.com"].includes(actual.hostname) ||
+    extractStableConversationIdFromUrl(actual.pathname) !== expectedId
+  ) {
+    throw new Error(
+      "Retained tab is no longer on the expected conversation; refusing to navigate or send.",
+    );
+  }
+  return expectedId;
+}
+
+/** A previous capture can be partial even when its run returned successfully. */
+export async function assertRetainedConversationReady(
+  Runtime: ChromeClient["Runtime"],
+  expectedUrl: string,
+  previousAnswerText: string,
+): Promise<void> {
+  const expectedId = await assertRetainedConversationUrl(Runtime, expectedUrl);
+  const snapshot = await readAssistantSnapshot(Runtime, undefined, expectedId);
+  const normalize = (text: string) => text.replace(/\s+/g, " ").trim();
+  const matches = (text?: string) =>
+    Boolean(previousAnswerText.trim() && text && normalize(text) === normalize(previousAnswerText));
+  const lastTurnIndex = async () => {
+    const { result } = await Runtime.evaluate({
+      expression: `(${buildConversationTurnListExpression()}).length - 1`,
+      returnByValue: true,
+    });
+    return result?.value;
+  };
+  const thinking = await readThinkingActivity(Runtime);
+  if (
+    !matches(snapshot?.text) ||
+    typeof snapshot?.turnIndex !== "number" ||
+    snapshot.turnIndex !== (await lastTurnIndex()) ||
+    !thinking.known ||
+    thinking.strong ||
+    (await isStopButtonVisible(Runtime))
+  ) {
+    throw new Error(
+      "Previous response changed, is generating, or cannot be verified; inspect and recapture it before following up.",
+    );
+  }
+  const completed = await pollAssistantCompletion(
+    Runtime,
+    Math.max(
+      5_000,
+      TERMINAL_GATE_CONFIG.minStableMs + TERMINAL_GATE_CONFIG.barConfirmCycles * 1_000 + 1_000,
+    ),
+    snapshot.turnIndex,
+    expectedId,
+  );
+  await assertRetainedConversationUrl(Runtime, expectedUrl);
+  if (!completed || !matches(completed.text) || snapshot.turnIndex !== (await lastTurnIndex())) {
+    throw new Error(
+      "Previous response is not confirmed complete and unchanged; refusing to send a follow-up.",
+    );
   }
 }
 

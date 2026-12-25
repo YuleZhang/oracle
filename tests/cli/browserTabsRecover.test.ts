@@ -5,6 +5,8 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { SessionMetadata } from "../../src/sessionStore.js";
 
+vi.mock("../../src/config.js", () => ({ loadUserConfig: async () => ({ config: {} }) }));
+
 const getPaths = async () => ({
   dir: path.join(os.tmpdir(), `oracle-recovery-mock-${randomUUID()}`),
 });

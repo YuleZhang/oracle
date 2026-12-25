@@ -15,6 +15,10 @@ import type { runBrowserMode } from "../browserMode.js";
 import { resolveBrowserExecutor } from "../browser/executor.js";
 import { resolveBrowserConfig, resolveBrowserNoFocus } from "../browser/config.js";
 import { RunSlots } from "./runSlots.js";
+import { ConversationTabs } from "./conversationTabs.js";
+import { extractStableConversationIdFromUrl } from "../browser/conversationUrl.js";
+import { readChatGptConversation, type ConversationRead } from "../browser/readConversation.js";
+import { resolveAttachRunningConnection } from "../browser/attachRunning.js";
 export { RunSlots } from "./runSlots.js";
 import { loadUserConfig } from "../config.js";
 import type { BrowserRunResult } from "../browserMode.js";
@@ -75,6 +79,7 @@ export interface RemoteServerOptions {
 
 interface RemoteServerDeps {
   runBrowser?: typeof runBrowserMode;
+  readConversation?: (url: string, preferredTargetId?: string) => Promise<ConversationRead>;
   /** Test-only cap. Operators always use the fixed request-body constant. */
   maxRequestBodyBytes?: number;
 }
@@ -179,6 +184,31 @@ export async function createRemoteServer(
   let legacyBusy = false;
   const controllers = new Set<AbortController>();
   const artifactRegistry = new Map<string, RegisteredRemoteArtifact>();
+  const conversationTabs = new ConversationTabs();
+  const readConversation =
+    deps.readConversation ??
+    (async (url: string, preferredTargetId?: string) => {
+      if (hostBrowserConfig.attachRunning) {
+        const endpoint = await resolveAttachRunningConnection(
+          hostBrowserConfig,
+          logger as BrowserLogger,
+        );
+        return readChatGptConversation(url, endpoint, preferredTargetId);
+      }
+      const endpoint = hostBrowserConfig.remoteChrome ?? {
+        host: "127.0.0.1",
+        port: await readDevToolsPort(
+          options.manualLoginProfileDir ?? path.join(os.homedir(), ".oracle", "browser-profile"),
+        ),
+      };
+      if (!endpoint.port)
+        throw new Error("The configured Chrome profile has no live debugging endpoint.");
+      return readChatGptConversation(
+        url,
+        { host: endpoint.host, port: endpoint.port },
+        preferredTargetId,
+      );
+    });
 
   if (!process.listenerCount("unhandledRejection")) {
     process.on("unhandledRejection", (reason) => {
@@ -312,7 +342,23 @@ export async function createRemoteServer(
       payload = JSON.parse(
         await readRequestBody(req, controller.signal, maxRequestBodyBytes),
       ) as RemoteRunPayload;
-      if (!payload || typeof payload.prompt !== "string") throw new Error("Missing prompt");
+      if (
+        !payload ||
+        (payload.operation !== undefined && !["read", "send"].includes(payload.operation))
+      )
+        throw new Error("Invalid operation");
+      if (payload.operation === "read") {
+        if (
+          payload.prompt?.trim() ||
+          payload.attachments?.length ||
+          payload.fallbackSubmission ||
+          payload.options?.followUpPrompts?.length ||
+          payload.options?.imageOutputRequested
+        )
+          throw new Error("Read requests cannot submit prompts or attachments");
+        payload.prompt = "";
+      } else if (typeof payload.prompt !== "string" || !payload.prompt.trim())
+        throw new Error("Missing prompt");
       payload.options ??= {};
       if (payload.browserConfig)
         payload.browserConfig.url = normalizeChatgptUrl(payload.browserConfig.url, CHATGPT_URL);
@@ -383,6 +429,7 @@ export async function createRemoteServer(
 
     const runId = randomUUID();
     let runDir = "";
+    let conversationLease: ReturnType<ConversationTabs["acquire"]> | undefined;
 
     let fallbackSubmission:
       | {
@@ -393,6 +440,65 @@ export async function createRemoteServer(
       | undefined;
     try {
       signal?.throwIfAborted();
+      if (
+        !payload.browserConfig?.resumeConversationUrl &&
+        payload.browserConfig?.url &&
+        extractStableConversationIdFromUrl(payload.browserConfig.url)
+      ) {
+        payload.browserConfig.resumeConversationUrl = payload.browserConfig.url;
+      }
+      const retainConversation = resolveBrowserProvider(model) !== "gemini";
+      const clientRequestedKeepBrowser = payload.browserConfig?.keepBrowser === true;
+      const conversationUrl = retainConversation
+        ? payload.browserConfig?.resumeConversationUrl
+        : undefined;
+      if (payload.operation === "read" && !conversationUrl)
+        throw new Error("Reading requires a ChatGPT conversation URL.");
+      conversationLease = retainConversation
+        ? conversationTabs.acquire(conversationUrl, payload.operation)
+        : undefined;
+      let liveTarget = conversationLease?.target;
+      if (conversationUrl) {
+        const observed = await readConversation(conversationUrl, liveTarget?.chromeTargetId);
+        const runtime = {
+          chromeTargetId: observed.targetId,
+          chromeHost: observed.host,
+          chromePort: observed.port,
+          chromeBrowserWSEndpoint: observed.browserWSEndpoint,
+          tabUrl: observed.url,
+          conversationId: observed.conversationId,
+        };
+        if (payload.operation === "read") {
+          conversationLease!.remember(
+            runtime,
+            observed.completionVerified,
+            observed.lastAssistantText,
+          );
+          sendEvent({
+            type: "result",
+            result: sanitizeResult({
+              answerText: observed.lastAssistantText,
+              answerMarkdown: observed.lastAssistantMarkdown ?? observed.lastAssistantText,
+              tookMs: Date.now() - runStartedAt,
+              answerTokens: 0,
+              answerChars: observed.lastAssistantText.length,
+              tabUrl: observed.url,
+              conversationId: observed.conversationId,
+              conversation: observed,
+            }),
+          });
+          return;
+        }
+        if (!observed.completionVerified)
+          throw new Error(
+            "Previous response is not confirmed complete; read the conversation before replying.",
+          );
+        liveTarget = {
+          ...runtime,
+          answerText: liveTarget?.answerText ?? observed.lastAssistantText,
+        };
+        conversationLease!.remember(runtime);
+      }
       logger(
         `[serve] Accepted run ${runId} from ${formatSocket(req)} (prompt ${payload.prompt.length} chars)`,
       );
@@ -453,10 +559,6 @@ export async function createRemoteServer(
       }) as BrowserLogger;
       automationLogger.verbose = Boolean(payload.options.verbose);
 
-      // Preserve an explicit request to leave the completed conversation tab
-      // open before the service forces `keepBrowser` for process lifetime.
-      const clientRequestedKeepBrowser = payload.browserConfig?.keepBrowser === true;
-
       // A client may describe the conversation it wants; it may not describe this
       // machine. Rebuilding the config from an allowlist rather than deleting
       // known-bad keys makes that the default: a field added to
@@ -516,14 +618,32 @@ export async function createRemoteServer(
         model,
         attachments,
         fallbackSubmission,
-        config: payload.browserConfig,
+        config: {
+          ...payload.browserConfig,
+          ...(retainConversation
+            ? { keepBrowser: true, archiveConversations: "never" as const }
+            : {}),
+          ...(liveTarget
+            ? {
+                attachRunning: false,
+                browserTabRef: liveTarget.chromeTargetId,
+                remoteChrome: {
+                  host: liveTarget.chromeHost ?? "127.0.0.1",
+                  port: liveTarget.chromePort!,
+                },
+                remoteChromeBrowserWSEndpoint: liveTarget.chromeBrowserWSEndpoint,
+              }
+            : {}),
+        },
+        reuseConversationTab: liveTarget
+          ? { previousAnswerText: liveTarget.answerText }
+          : undefined,
+        runtimeHintCb: conversationLease ? (hint) => conversationLease!.remember(hint) : undefined,
         signal,
-        // `keepBrowser` above preserves the authenticated shared Chrome
-        // process. This separate service policy closes only a successfully
-        // captured tab owned by this run, preventing one renderer leak per
-        // request while incomplete/reattachable tabs remain untouched.
-        closeOwnedTabOnComplete: Boolean(manualLoginDefault && !clientRequestedKeepBrowser),
-        closeOwnedTabOnCancel: !clientRequestedKeepBrowser,
+        // Keep the conversation page available for later reads and replies.
+        closeOwnedTabOnComplete:
+          !retainConversation && Boolean(manualLoginDefault && !clientRequestedKeepBrowser),
+        closeOwnedTabOnCancel: !retainConversation && !clientRequestedKeepBrowser,
         log: automationLogger,
         heartbeatIntervalMs: payload.options.heartbeatIntervalMs,
         verbose: payload.options.verbose,
@@ -533,6 +653,7 @@ export async function createRemoteServer(
       });
 
       signal?.throwIfAborted();
+      conversationLease?.remember(result, true, result.answerText);
       const artifactRegistration = await registerRemoteArtifacts({
         runId,
         result,
@@ -578,6 +699,7 @@ export async function createRemoteServer(
         `[serve] Run ${runId} ${cancelled ? "cancelled" : "failed"} after ${Date.now() - runStartedAt}ms: ${message}`,
       );
     } finally {
+      conversationLease?.release();
       detachController();
       legacyBusy = false;
       release();
@@ -1147,6 +1269,9 @@ function sanitizeResult(
     return sanitized;
   };
   return {
+    conversation: result.conversation
+      ? { ...result.conversation, host: undefined, port: undefined, browserWSEndpoint: undefined }
+      : undefined,
     answerText: sanitizeAnswer(result.answerText) ?? "",
     answerMarkdown: sanitizeAnswer(result.answerMarkdown) ?? "",
     answerHtml: sanitizeAnswer(result.answerHtml),

@@ -24,6 +24,9 @@ import { resolveOutputPath } from "./writeOutputPath.js";
 import { persistBrowserHarvest } from "./harvestIntegrity.js";
 import { completeOwnedBrowserHarvest } from "./recoveredBrowserHarvest.js";
 import type { BrowserHarvestIntegrity } from "../sessionManager.js";
+import { loadUserConfig } from "../config.js";
+import { resolveRemoteServiceConfig } from "../remote/remoteServiceConfig.js";
+import { executeConversation } from "./conversation.js";
 
 const LIVE_POLL_MS = 2000;
 const DEFAULT_STALL_THRESHOLD_MS = 60_000;
@@ -338,6 +341,43 @@ export async function harvestSessionBrowserOutput(
   if (!meta) {
     throw new Error(`No session found with ID ${sessionId}.`);
   }
+  const { config: userConfig } = await loadUserConfig();
+  const remote = resolveRemoteServiceConfig({ userConfig });
+  if (remote.host) {
+    if (options.browserTabRef)
+      throw new Error("Use oracle conversation <url> to select a conversation through the bridge.");
+    const url =
+      meta.browser?.runtime?.tabUrl ??
+      meta.browser?.config?.resumeConversationUrl ??
+      meta.options?.browserResumeConversationUrl;
+    if (!url)
+      throw new Error(
+        "This session has no conversation URL; use oracle conversation <url> to inspect the existing page.",
+      );
+    const result = await executeConversation(url);
+    const observed = result.conversation!;
+    // An ambiguous send may not belong to the latest webpage turn. Return the read,
+    // but do not mark the session successful or retire its tab on that evidence.
+    if (
+      observed.completionVerified &&
+      harvestMatchesSessionPrompt(
+        observed,
+        meta.browser?.runtime?.submittedPromptHash ?? undefined,
+      ) &&
+      typeof meta.browser?.runtime?.submittedPromptHash === "string"
+    ) {
+      await persistBrowserHarvest(sessionId, observed);
+    }
+    if (options.writeOutputPath)
+      await maybeWriteHarvestOutput(
+        options.writeOutputPath,
+        meta.cwd ?? process.cwd(),
+        result.answerMarkdown,
+      );
+    if (!options.quietOutput)
+      console.log(`Completion verified: ${observed.completionVerified}\n${result.answerMarkdown}`);
+    return observed;
+  }
   const recordedEndpoint = await sessionBrowserEndpoint(meta);
   const initialEndpoint = recordedEndpoint ?? {
     host: DEFAULT_REMOTE_CHROME_HOST,
@@ -410,6 +450,23 @@ export async function liveTailSessionBrowserOutput(
   const meta = await sessionStore.readSession(sessionId);
   if (!meta) {
     throw new Error(`No session found with ID ${sessionId}.`);
+  }
+  const { config: userConfig } = await loadUserConfig();
+  if (resolveRemoteServiceConfig({ userConfig }).host) {
+    const deadline = Date.now() + (options.stallThresholdMs ?? DEFAULT_STALL_THRESHOLD_MS);
+    while (true) {
+      const observed = await harvestSessionBrowserOutput(sessionId, {
+        ...options,
+        quietOutput: true,
+      });
+      if (observed.state === "completed" || Date.now() >= deadline) {
+        console.log(
+          `state=${observed.state}\n${observed.lastAssistantMarkdown ?? observed.lastAssistantText}`,
+        );
+        return observed;
+      }
+      await new Promise((resolve) => setTimeout(resolve, LIVE_POLL_MS));
+    }
   }
   const recordedEndpoint = await sessionBrowserEndpoint(meta);
   let endpoint = recordedEndpoint ?? {

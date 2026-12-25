@@ -439,7 +439,7 @@ describe("remote browser service", () => {
   );
 
   test.skipIf(!CAN_LISTEN_LOCALHOST)(
-    "keeps manual-login Chrome but requests completed run-tab cleanup",
+    "keeps manual-login Chrome and its conversation tab for subsequent reads",
     async () => {
       const manualLoginProfileDir = "/tmp/oracle-manual-login-profile-test";
       const cleanupPolicies: Array<boolean | undefined> = [];
@@ -490,7 +490,7 @@ describe("remote browser service", () => {
         });
 
         expect(explicitlyKept.answerText).toBe("done");
-        expect(cleanupPolicies).toEqual([true, false]);
+        expect(cleanupPolicies).toEqual([false, false]);
       } finally {
         await server.close();
       }
