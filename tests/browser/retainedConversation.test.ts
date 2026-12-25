@@ -80,6 +80,26 @@ test("accepts unchanged completed text only after the completion debounce", asyn
   await expect(promise).resolves.toBeUndefined();
 });
 
+test.each([
+  "Review\nJavaScript\nconst fixed = true;\nHTML\n<pre>code</pre>\nREVIEW_DONE",
+  "Review\nconst fixed = true;\n<pre>code</pre>\nREVIEW_DONE",
+])("compares code-block answers consistently with raw or cleaned captures", async (previous) => {
+  vi.useFakeTimers();
+  const text = "Review\nJavaScript\nconst fixed = true;\nHTML\n<pre>code</pre>\nREVIEW_DONE";
+  const promise = assertRetainedConversationReady(page({ text }), url, previous);
+  await Promise.all([expect(promise).resolves.toBeUndefined(), vi.runAllTimersAsync()]);
+});
+
+test("language-label cleanup still refuses a changed code body", async () => {
+  await expect(
+    assertRetainedConversationReady(
+      page({ text: "Review\nJavaScript\nconst fixed = false;\nREVIEW_DONE" }),
+      url,
+      "Review\nconst fixed = true;\nREVIEW_DONE",
+    ),
+  ).rejects.toThrow("before following up");
+});
+
 test("quiet text without positive completion proof is refused", async () => {
   vi.useFakeTimers();
   const assertion = expect(

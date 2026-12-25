@@ -763,7 +763,8 @@ export async function assertRetainedConversationReady(
 ): Promise<void> {
   const expectedId = await assertRetainedConversationUrl(Runtime, expectedUrl);
   const snapshot = await readAssistantSnapshot(Runtime, undefined, expectedId);
-  const normalize = (text: string) => text.replace(/\s+/g, " ").trim();
+  // Snapshots include code language labels; captured answers pass through the same cleanup.
+  const normalize = (text: string) => cleanAssistantText(text).replace(/\s+/g, " ").trim();
   const matches = (text?: string) =>
     Boolean(previousAnswerText.trim() && text && normalize(text) === normalize(previousAnswerText));
   const lastTurnIndex = async () => {
