@@ -419,6 +419,12 @@ Each task keeps one dedicated page across its requests. Use `oracle conversation
 
 Image-only replies require decoded webpage images, a current-turn export action, no active generation/thinking, and stable completion evidence. An image URL or preview alone cannot establish completion. `--generate-image <path>` without a prompt saves the current completed images through the existing artifact transfer; with a prompt it saves the newly generated images. Image IDs, file signatures and expected byte sizes are checked before task cleanup. Request cleanup only after the client reports all files delivered successfully. Missing selectors or artifacts stop the operation; they never trigger another generation request.
 
+Image replies through `oracle conversation` also validate the submitted user turn, exact target, completed image signature and full saved-image set before returning artifacts. If the shared image capture finishes early or saves only part of the result, the command fails and preserves the page. Inspect it with `oracle conversation <url> --json`, then save the completed images with `--generate-image`; do not repeat the generation prompt automatically.
+
+Retained state records the latest assistant turn separately from multi-turn transcripts, including the captured image signature. Changed image replies require an explicit read before another send. Known retained Chrome endpoints are reused from host-owned runtime metadata, including temporary cookie-sync profiles; recovering those temporary instances after a host restart still requires configuring their live endpoint.
+
+Remote session `--live` polls through temporary busy responses and resets its stall timer when answer content changes. With `--write-output`, it writes only after verifying that the completed answer belongs to the session's submitted user turn.
+
 This is one page per task; generating conversations cannot share a tab by navigating between them during DOM capture. Unique end markers remain useful for automated text reviews. Upgrade both bridge endpoints together; `--reuse-conversation-tabs` is no longer a service option.
 
 Prefer to keep Chrome entirely on the remote Mac (no DevTools tunneling, no manual cookie shuffling)? Use the built-in service:

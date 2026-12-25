@@ -69,6 +69,7 @@ import {
   throwIfAssistantUiError,
   assertRetainedConversationUrl,
   assertRetainedConversationReady,
+  readCompletedImageSignature,
 } from "./actions/assistantResponse.js";
 import {
   finalizeProviderNativeCapture,
@@ -2271,6 +2272,13 @@ async function runBrowserModeInternal(
       logger,
     );
     const savedArtifacts = appendArtifacts(browserArtifactsWithCapture, [transcriptArtifact]);
+    const imageSnapshot = imageArtifacts.generatedImages.length
+      ? await readAssistantSnapshot(Runtime, baselineTurns ?? undefined, expectedConversationId())
+      : null;
+    const lastAssistantImageSignature =
+      typeof imageSnapshot?.turnIndex === "number"
+        ? ((await readCompletedImageSignature(Runtime, imageSnapshot.turnIndex)) ?? undefined)
+        : undefined;
     const archive = await maybeArchiveCompletedConversation({
       Runtime,
       logger,
@@ -2289,6 +2297,8 @@ async function runBrowserModeInternal(
     return {
       answerText,
       answerMarkdown,
+      lastAssistantText: turns.at(-1)?.answerText,
+      lastAssistantImageSignature,
       answerHtml: answerHtml.length > 0 ? answerHtml : undefined,
       artifacts: savedArtifacts,
       providerNativeCapture: providerCapture.summary,
@@ -3737,6 +3747,13 @@ async function runRemoteBrowserMode(
       logger,
     );
     const savedArtifacts = appendArtifacts(browserArtifactsWithCapture, [transcriptArtifact]);
+    const imageSnapshot = imageArtifacts.generatedImages.length
+      ? await readAssistantSnapshot(Runtime, baselineTurns ?? undefined, expectedConversationId())
+      : null;
+    const lastAssistantImageSignature =
+      typeof imageSnapshot?.turnIndex === "number"
+        ? ((await readCompletedImageSignature(Runtime, imageSnapshot.turnIndex)) ?? undefined)
+        : undefined;
     const archive = await maybeArchiveCompletedConversation({
       Runtime,
       logger,
@@ -3756,6 +3773,8 @@ async function runRemoteBrowserMode(
     return {
       answerText,
       answerMarkdown,
+      lastAssistantText: turns.at(-1)?.answerText,
+      lastAssistantImageSignature,
       answerHtml: answerHtml.length > 0 ? answerHtml : undefined,
       tookMs: durationMs,
       answerTokens,

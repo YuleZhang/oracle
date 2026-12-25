@@ -468,6 +468,7 @@ test("restored history is owned but an adopted existing tab remains borrowed", a
       url,
       snapshot.targetId,
       expect.objectContaining({ recover: false }),
+      { host: "127.0.0.1", port: 9223, browserWSEndpoint: undefined },
     );
   } finally {
     await server.close();
@@ -511,8 +512,10 @@ test("image follow-ups compare webpage evidence rather than the exported file no
   const runBrowser = vi.fn(async () => ({
     ...result,
     answerText: "Generated image. Saved to: host/image.png",
+    lastAssistantText: "Generated image.",
+    lastAssistantImageSignature: "image-one",
   }));
-  const imageSnapshot = {
+  let imageSnapshot = {
     ...snapshot,
     lastAssistantText: "Generated image.",
     images: [{ url: "image-url" }],
@@ -528,6 +531,7 @@ test("image follow-ups compare webpage evidence rather than the exported file no
   });
   try {
     await execute({ prompt: "first" });
+    imageSnapshot = { ...imageSnapshot, imageSignature: "image-two" };
     await execute({ prompt: "adjust the image", config: { resumeConversationUrl: url } });
     expect(runBrowser).toHaveBeenLastCalledWith(
       expect.objectContaining({
@@ -538,6 +542,111 @@ test("image follow-ups compare webpage evidence rather than the exported file no
       }),
     );
   } finally {
+    await server.close();
+  }
+});
+
+test("multi-turn output keeps the latest assistant text as the retained baseline", async () => {
+  const transcript = "## Initial response\n\nfirst\n\n## Follow-up 1\n\nlatest answer";
+  const runBrowser = vi.fn(async () => ({
+    ...result,
+    answerText: transcript,
+    answerMarkdown: transcript,
+    lastAssistantText: "latest answer",
+  }));
+  const server = await createRemoteServer(
+    { host: "127.0.0.1", port: 0, token: "multi-turn", logger: () => {} },
+    { runBrowser, readConversation: async () => snapshot },
+  );
+  const execute = createRemoteBrowserExecutor({
+    host: `127.0.0.1:${server.port}`,
+    token: "multi-turn",
+  });
+  try {
+    const first = await execute({ prompt: "first" });
+    expect(first.answerText).toBe(transcript);
+    await execute({ prompt: "next", config: { resumeConversationUrl: url } });
+    expect(runBrowser).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        reuseConversationTab: expect.objectContaining({ previousAnswerText: "latest answer" }),
+      }),
+    );
+  } finally {
+    await server.close();
+  }
+});
+
+test("a requested conversation URL is normalized before retention identity is extracted", async () => {
+  const runBrowser = vi.fn(async (options: BrowserRunOptions) => {
+    await options.runtimeHintCb?.(result);
+    return result;
+  });
+  const readConversation = vi.fn(async () => snapshot);
+  const server = await createRemoteServer(
+    { host: "127.0.0.1", port: 0, token: "normalized-url", logger: () => {} },
+    { runBrowser, readConversation },
+  );
+  const execute = createRemoteBrowserExecutor({
+    host: `127.0.0.1:${server.port}`,
+    token: "normalized-url",
+  });
+  try {
+    await execute({ prompt: "first" });
+    await execute({ prompt: "next", config: { chatgptUrl: `${url} ` } });
+    expect(readConversation).toHaveBeenCalledOnce();
+    expect(readConversation).toHaveBeenCalledWith(url, result.chromeTargetId, expect.anything(), {
+      host: "127.0.0.1",
+      port: 9223,
+      browserWSEndpoint: undefined,
+    });
+    expect(runBrowser).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        reuseConversationTab: expect.objectContaining({ previousAnswerText: result.answerText }),
+      }),
+    );
+  } finally {
+    await server.close();
+  }
+});
+
+test("a swallowed runtime hint lease conflict aborts the current run", async () => {
+  let finish: (() => void) | undefined;
+  const runBrowser = vi.fn(async (options: BrowserRunOptions) => {
+    if (options.prompt === "retained run") {
+      await options.runtimeHintCb?.(result);
+      await new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+    } else {
+      expect(() => options.runtimeHintCb?.(result)).toThrow("active run");
+      expect(options.signal?.aborted).toBe(true);
+      return { ...result, tabUrl: undefined };
+    }
+    return result;
+  });
+  const server = await createRemoteServer(
+    {
+      host: "127.0.0.1",
+      port: 0,
+      token: "hint-conflict",
+      logger: () => {},
+      maxConcurrentRuns: 2,
+    },
+    { runBrowser, readConversation: async () => snapshot },
+  );
+  const execute = createRemoteBrowserExecutor({
+    host: `127.0.0.1:${server.port}`,
+    token: "hint-conflict",
+  });
+  let retained: Promise<unknown> | undefined;
+  try {
+    retained = execute({ prompt: "retained run", config: { resumeConversationUrl: url } });
+    await vi.waitFor(() => expect(finish).toBeDefined());
+    await expect(execute({ prompt: "conflicting run" })).rejects.toThrow("Browser run cancelled.");
+    expect(runBrowser).toHaveBeenCalledTimes(2);
+  } finally {
+    finish?.();
+    await retained;
     await server.close();
   }
 });

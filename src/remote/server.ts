@@ -16,6 +16,8 @@ import { resolveBrowserExecutor } from "../browser/executor.js";
 import { resolveBrowserConfig, resolveBrowserNoFocus } from "../browser/config.js";
 import { RunSlots } from "./runSlots.js";
 import { ConversationTabs } from "./conversationTabs.js";
+import { browserPromptFingerprint } from "../browser/promptFingerprint.js";
+import { validateSavedGeneratedImages } from "../browser/chatgptImages.js";
 import { extractStableConversationIdFromUrl } from "../browser/conversationUrl.js";
 import {
   readChatGptConversation,
@@ -87,6 +89,7 @@ interface RemoteServerDeps {
     url: string,
     preferredTargetId?: string,
     options?: Parameters<typeof readChatGptConversation>[3],
+    trustedEndpoint?: Parameters<typeof readChatGptConversation>[1],
   ) => Promise<ConversationRead>;
   closeConversation?: typeof closeChatGptConversation;
   /** Test-only cap. Operators always use the fixed request-body constant. */
@@ -200,7 +203,11 @@ export async function createRemoteServer(
       url: string,
       preferredTargetId?: string,
       readOptions?: Parameters<typeof readChatGptConversation>[3],
+      trustedEndpoint?: Parameters<typeof readChatGptConversation>[1],
     ) => {
+      if (trustedEndpoint?.port) {
+        return readChatGptConversation(url, trustedEndpoint, preferredTargetId, readOptions);
+      }
       if (hostBrowserConfig.attachRunning) {
         const endpoint = await resolveAttachRunningConnection(
           hostBrowserConfig,
@@ -454,7 +461,10 @@ export async function createRemoteServer(
       | undefined;
     try {
       signal?.throwIfAborted();
-      const requestedUrl = payload.browserConfig?.chatgptUrl ?? payload.browserConfig?.url;
+      const requestedUrl = normalizeChatgptUrl(
+        payload.browserConfig?.chatgptUrl ?? payload.browserConfig?.url,
+        CHATGPT_URL,
+      );
       if (
         !payload.browserConfig?.resumeConversationUrl &&
         requestedUrl &&
@@ -479,23 +489,34 @@ export async function createRemoteServer(
           throw new Error(
             "This service has no ownership record for the conversation tab; borrowed or unknown tabs are preserved.",
           );
-        const observed = await readConversation(conversationUrl, liveTarget?.chromeTargetId, {
-          recover: payload.operation !== "close",
-          noFocus: hostBrowserConfig.noFocus,
-          imageOutputPath:
-            payload.operation === "read" && payload.options.imageOutputRequested
-              ? path.join(resolveSessionArtifactsDir(`conversation-${runId}`), "generated.png")
-              : undefined,
-          onCreated: (owned) =>
-            conversationLease!.remember({
-              chromeTargetId: owned.targetId,
-              chromeHost: owned.host,
-              chromePort: owned.port,
-              chromeBrowserWSEndpoint: owned.browserWSEndpoint,
-              tabUrl: conversationUrl,
-              ownedRecoveryTarget: owned,
-            }),
-        });
+        const observed = await readConversation(
+          conversationUrl,
+          liveTarget?.chromeTargetId,
+          {
+            recover: payload.operation !== "close",
+            noFocus: hostBrowserConfig.noFocus,
+            imageOutputPath:
+              payload.operation === "read" && payload.options.imageOutputRequested
+                ? path.join(resolveSessionArtifactsDir(`conversation-${runId}`), "generated.png")
+                : undefined,
+            onCreated: (owned) =>
+              conversationLease!.remember({
+                chromeTargetId: owned.targetId,
+                chromeHost: owned.host,
+                chromePort: owned.port,
+                chromeBrowserWSEndpoint: owned.browserWSEndpoint,
+                tabUrl: conversationUrl,
+                ownedRecoveryTarget: owned,
+              }),
+          },
+          liveTarget?.chromePort
+            ? {
+                host: liveTarget.chromeHost ?? "127.0.0.1",
+                port: liveTarget.chromePort,
+                browserWSEndpoint: liveTarget.chromeBrowserWSEndpoint,
+              }
+            : undefined,
+        );
         const runtime = {
           chromeTargetId: observed.targetId,
           chromeHost: observed.host,
@@ -553,6 +574,7 @@ export async function createRemoteServer(
             observed.completionVerified,
             observed.lastAssistantText,
             observed.savedImages,
+            observed.imageSignature,
           );
           sendEvent({
             type: "result",
@@ -576,12 +598,16 @@ export async function createRemoteServer(
           throw new Error(
             "Previous response is not confirmed complete; read the conversation before replying.",
           );
-        previousImageSignature = observed.imageSignature;
+        previousImageSignature = liveTarget?.imageSignature;
+        if (observed.images?.length && previousImageSignature === undefined) {
+          throw new Error(
+            "The previous image response has no retained capture baseline; read the conversation before replying.",
+          );
+        }
         liveTarget = {
           ...runtime,
-          answerText: observed.images?.length
-            ? observed.lastAssistantText
-            : (liveTarget?.answerText ?? observed.lastAssistantText),
+          answerText: liveTarget?.answerText ?? observed.lastAssistantText,
+          imageSignature: liveTarget?.imageSignature,
         };
         conversationLease!.remember(runtime);
       }
@@ -728,7 +754,16 @@ export async function createRemoteServer(
               ownedTarget: liveTarget.ownedRecoveryTarget,
             }
           : undefined,
-        runtimeHintCb: conversationLease ? (hint) => conversationLease!.remember(hint) : undefined,
+        runtimeHintCb: conversationLease
+          ? (hint) => {
+              try {
+                conversationLease!.remember(hint);
+              } catch (error) {
+                controller.abort(error);
+                throw error;
+              }
+            }
+          : undefined,
         signal,
         // Keep the conversation page available for later reads and replies.
         closeOwnedTabOnComplete:
@@ -743,7 +778,52 @@ export async function createRemoteServer(
       });
 
       signal?.throwIfAborted();
-      conversationLease?.remember(result, true, result.answerText, result.savedImages);
+      if (conversationUrl && hostImageOutputPath) {
+        const observed = await readConversation(
+          conversationUrl,
+          result.chromeTargetId,
+          { recover: false, noFocus: hostBrowserConfig.noFocus },
+          {
+            host: result.chromeHost,
+            port: result.chromePort,
+            browserWSEndpoint: result.chromeBrowserWSEndpoint,
+          },
+        );
+        const samePrompt =
+          typeof result.submittedPromptHash === "string" &&
+          typeof observed.lastUserMessageId === "string" &&
+          observed.lastUserMessageId.trim() &&
+          [observed.lastUserTextRaw ?? observed.lastUserText, observed.lastUserContentText].some(
+            (text) =>
+              typeof text === "string" &&
+              browserPromptFingerprint(text, observed.lastUserMessageId!) ===
+                result.submittedPromptHash,
+          );
+        if (
+          !result.chromeTargetId ||
+          observed.targetId !== result.chromeTargetId ||
+          !samePrompt ||
+          !observed.assistantFollowsLatestUser ||
+          !observed.completionVerified ||
+          !observed.imageSignature ||
+          !observed.images?.length ||
+          result.savedImages?.length !== observed.images.length ||
+          !(await validateSavedGeneratedImages(observed.images, result.savedImages))
+        ) {
+          throw new Error(
+            "Image reply is not verified complete and fully saved for the submitted turn; the tab was preserved. Read the conversation before retrying.",
+          );
+        }
+        result.lastAssistantText = observed.lastAssistantText;
+        result.lastAssistantImageSignature = observed.imageSignature;
+      }
+      conversationLease?.remember(
+        result,
+        true,
+        result.lastAssistantText ?? result.answerText,
+        result.savedImages,
+        result.lastAssistantImageSignature,
+      );
       const artifactRegistration = await registerRemoteArtifacts({
         runId,
         result,

@@ -100,6 +100,32 @@ test("language-label cleanup still refuses a changed code body", async () => {
   ).rejects.toThrow("before following up");
 });
 
+test("refuses changed code indentation before another send", async () => {
+  vi.useFakeTimers();
+  const assertion = expect(
+    assertRetainedConversationReady(
+      page({ text: "if enabled:\n    foo()\n    bar()" }),
+      url,
+      "if enabled:\n    foo()\nbar()",
+    ),
+  ).rejects.toThrow("before following up");
+  await vi.runAllTimersAsync();
+  await assertion;
+});
+
+test.each(["if enabled:\n    foo()\n    bar()", "Python\nif enabled:\n    foo()\n    bar()"])(
+  "preserves unchanged code indentation with raw or cleaned captures %j",
+  async (previous) => {
+    vi.useFakeTimers();
+    const promise = assertRetainedConversationReady(
+      page({ text: "Python\nif enabled:\n    foo()\n    bar()" }),
+      url,
+      previous,
+    );
+    await Promise.all([expect(promise).resolves.toBeUndefined(), vi.runAllTimersAsync()]);
+  },
+);
+
 test("quiet text without positive completion proof is refused", async () => {
   vi.useFakeTimers();
   const assertion = expect(

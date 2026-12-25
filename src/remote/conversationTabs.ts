@@ -26,6 +26,7 @@ export class ConversationTabs {
       runtime: BrowserRuntimeMetadata;
       ready: boolean;
       answerText: string;
+      imageSignature?: string;
       savedImages?: SavedBrowserImage[];
     }
   >();
@@ -41,7 +42,11 @@ export class ConversationTabs {
       held.add(id);
     };
     let target:
-      | (BrowserRuntimeMetadata & { answerText: string; savedImages?: SavedBrowserImage[] })
+      | (BrowserRuntimeMetadata & {
+          answerText: string;
+          imageSignature?: string;
+          savedImages?: SavedBrowserImage[];
+        })
       | undefined;
     if (url) {
       const id = conversationKey(url);
@@ -54,7 +59,12 @@ export class ConversationTabs {
         );
       claim(id);
       if (entry) {
-        target = { ...entry.runtime, answerText: entry.answerText, savedImages: entry.savedImages };
+        target = {
+          ...entry.runtime,
+          answerText: entry.answerText,
+          imageSignature: entry.imageSignature,
+          savedImages: entry.savedImages,
+        };
         if (operation === "send") entry.ready = false;
       }
     }
@@ -65,6 +75,7 @@ export class ConversationTabs {
         ready = false,
         answerText = "",
         savedImages?: SavedBrowserImage[],
+        imageSignature?: string,
       ) => {
         if (!runtime.tabUrl || !runtime.chromeTargetId || !runtime.chromePort) return;
         let id: string;
@@ -84,6 +95,7 @@ export class ConversationTabs {
           runtime: { ...runtime, ownedRecoveryTarget },
           ready,
           answerText,
+          imageSignature,
           savedImages: savedImages ?? previous?.savedImages,
         });
       },

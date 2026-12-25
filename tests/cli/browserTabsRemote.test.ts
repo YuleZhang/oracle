@@ -15,7 +15,7 @@ vi.mock("../../src/config.js", () => ({
 }));
 vi.mock("../../src/sessionStore.js", () => ({
   sessionStore: {
-    sessionsDir: () => "/home_more/zhangyu/temp/oracle-pr1-review/sessions",
+    sessionsDir: () => ".oracle-test-sessions",
     readSession: async () => ({
       id: "test",
       browser: {
@@ -98,7 +98,108 @@ test("writes output only after verifying the completed session turn", async () =
 });
 
 test("live reads use the bridge rather than another CDP tunnel", async () => {
+  state.hash = browserPromptFingerprint("question", "user-id");
   await liveTailSessionBrowserOutput("test");
+  expect(executeConversation).toHaveBeenCalledOnce();
+});
+
+test("live polling continues while the answer changes beyond the stall threshold", async () => {
+  vi.useFakeTimers();
+  const write = vi.spyOn(fs, "writeFile").mockResolvedValue();
+  state.hash = browserPromptFingerprint("question", "user-id");
+  const original = await executeConversation("https://chatgpt.com/c/remote-task");
+  let reads = 0;
+  vi.mocked(executeConversation).mockImplementation(async () => {
+    reads++;
+    return {
+      ...original,
+      conversation: {
+        ...original.conversation!,
+        lastAssistantText: `answer ${reads}`,
+        completionVerified: reads === 5,
+        state: reads === 5 ? "completed" : "running",
+      },
+    };
+  });
+  try {
+    const pending = liveTailSessionBrowserOutput("test", {
+      stallThresholdMs: 3000,
+      writeOutputPath: "review.md",
+    });
+    await vi.runAllTimersAsync();
+    expect((await pending).state).toBe("completed");
+    expect(reads).toBe(5);
+    expect(write).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining("review.md"),
+      "answer 5",
+      "utf8",
+    );
+  } finally {
+    write.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+test("live polling bounds retries while the bridge remains busy", async () => {
+  vi.useFakeTimers();
+  vi.mocked(executeConversation).mockRejectedValue(new Error("busy"));
+  try {
+    const pending = liveTailSessionBrowserOutput("test", { stallThresholdMs: 3000 });
+    const assertion = expect(pending).rejects.toThrow("busy");
+    await vi.runAllTimersAsync();
+    await assertion;
+    expect(executeConversation).toHaveBeenCalledTimes(3);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test.each([
+  "busy",
+  "queue_full",
+  "This conversation already has an active run; wait before following up.",
+])("live polling retries transient read failure: %s", async (message) => {
+  vi.useFakeTimers();
+  state.hash = browserPromptFingerprint("question", "user-id");
+  vi.mocked(executeConversation).mockRejectedValueOnce(new Error(message));
+  try {
+    const pending = liveTailSessionBrowserOutput("test");
+    const assertion = expect(pending).resolves.toMatchObject({ state: "completed" });
+    await vi.runAllTimersAsync();
+    await assertion;
+    expect(executeConversation).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("live polling reports a stalled answer only after its content stops changing", async () => {
+  vi.useFakeTimers();
+  const original = await executeConversation("https://chatgpt.com/c/remote-task");
+  vi.mocked(executeConversation).mockResolvedValue({
+    ...original,
+    conversation: {
+      ...original.conversation!,
+      completionVerified: false,
+      state: "running",
+    },
+  });
+  try {
+    const pending = liveTailSessionBrowserOutput("test", { stallThresholdMs: 3000 });
+    await vi.runAllTimersAsync();
+    expect((await pending).state).toBe("stalled");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("live polling rejects a completed response belonging to a different session turn", async () => {
+  await expect(liveTailSessionBrowserOutput("test")).rejects.toThrow("session");
+});
+
+test("live polling does not retry authentication failures", async () => {
+  vi.mocked(executeConversation).mockRejectedValueOnce(new Error("unauthorized"));
+  await expect(liveTailSessionBrowserOutput("test")).rejects.toThrow("unauthorized");
   expect(executeConversation).toHaveBeenCalledOnce();
 });
 

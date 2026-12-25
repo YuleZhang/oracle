@@ -460,17 +460,50 @@ export async function liveTailSessionBrowserOutput(
   }
   const { config: userConfig } = await loadUserConfig();
   if (resolveRemoteServiceConfig({ userConfig }).host) {
-    const deadline = Date.now() + (options.stallThresholdMs ?? DEFAULT_STALL_THRESHOLD_MS);
+    const stallThresholdMs = options.stallThresholdMs ?? DEFAULT_STALL_THRESHOLD_MS;
+    let unchangedSince = Date.now();
+    let lastText: string | undefined;
     while (true) {
-      const observed = await harvestSessionBrowserOutput(sessionId, {
-        ...options,
-        quietOutput: true,
-      });
-      if (observed.state === "completed" || Date.now() >= deadline) {
+      let observed: ChatGptTabSummary;
+      try {
+        observed = await harvestSessionBrowserOutput(sessionId, {
+          ...options,
+          writeOutputPath: undefined,
+          quietOutput: true,
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const busy = [
+          "busy",
+          "queue_full",
+          "This conversation already has an active run; wait before following up.",
+        ].includes(message);
+        if (!busy || Date.now() - unchangedSince >= stallThresholdMs) throw error;
+        await new Promise((resolve) => setTimeout(resolve, LIVE_POLL_MS));
+        continue;
+      }
+      const text = observed.lastAssistantMarkdown ?? observed.lastAssistantText;
+      if (text !== lastText) {
+        lastText = text;
+        unchangedSince = Date.now();
         console.log(
-          `state=${observed.state}\n${observed.lastAssistantMarkdown ?? observed.lastAssistantText}`,
+          `[${new Date().toISOString()}] state=${observed.state} snippet=${snippet(text, 160)}`,
         );
+      }
+      if (observed.state === "completed") {
+        const fingerprint = meta.browser?.runtime?.submittedPromptHash;
+        if (typeof fingerprint !== "string" || !harvestMatchesSessionPrompt(observed, fingerprint))
+          throw new Error(
+            "Completed webpage response does not match this session; inspect oracle conversation <url> instead.",
+          );
+        if (options.writeOutputPath)
+          await maybeWriteHarvestOutput(options.writeOutputPath, meta.cwd ?? process.cwd(), text);
+        console.log(`state=completed\n${text}`);
         return observed;
+      }
+      if (Date.now() - unchangedSince >= stallThresholdMs) {
+        console.log(`state=stalled\n${text}`);
+        return { ...observed, state: "stalled" };
       }
       await new Promise((resolve) => setTimeout(resolve, LIVE_POLL_MS));
     }

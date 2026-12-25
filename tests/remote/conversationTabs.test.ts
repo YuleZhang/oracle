@@ -27,6 +27,16 @@ test("failed or ambiguous runs cannot be automatically resubmitted", () => {
   expect(() => tabs.acquire(url)).toThrow("incomplete or ambiguous");
 });
 
+test("retains the confirmed image signature for the next follow-up", () => {
+  const tabs = new ConversationTabs();
+  const initial = tabs.acquire();
+  initial.remember(runtime, true, "Generated image.", undefined, "image-one");
+  initial.release();
+  const resumed = tabs.acquire(url);
+  expect(resumed.target?.imageSignature).toBe("image-one");
+  resumed.release();
+});
+
 test("defers unknown conversations to live lookup and retains incomplete initial runs", () => {
   const tabs = new ConversationTabs();
   const unknown = tabs.acquire(url);
