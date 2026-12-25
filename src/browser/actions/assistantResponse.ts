@@ -431,18 +431,7 @@ export async function waitForAssistantResponse(
     throw new Error("Unable to capture assistant response");
   }
 
-  const refreshed = await refreshAssistantSnapshot(
-    Runtime,
-    parsed,
-    logger,
-    minTurnIndex,
-    expectedConversationId,
-  );
-  const candidate = refreshed ?? parsed;
-  if (isGeneratedImageAssistantAnswer(candidate)) {
-    logger("Captured assistant generated image response");
-    return candidate;
-  }
+  await refreshAssistantSnapshot(Runtime, parsed, logger, minTurnIndex, expectedConversationId);
   // The observer/refresh path can race ahead of true completion: a settled GPT-5.5 Pro
   // preamble (or any mid-stream capture) looks done for a moment before the reasoning/tool
   // phase begins. Re-confirm EVERY captured text through the terminal-only poller, which
@@ -770,6 +759,7 @@ export async function assertRetainedConversationReady(
   Runtime: ChromeClient["Runtime"],
   expectedUrl: string,
   previousAnswerText: string,
+  previousImageSignature?: string,
 ): Promise<void> {
   const expectedId = await assertRetainedConversationUrl(Runtime, expectedUrl);
   const snapshot = await readAssistantSnapshot(Runtime, undefined, expectedId);
@@ -806,7 +796,13 @@ export async function assertRetainedConversationReady(
     expectedId,
   );
   await assertRetainedConversationUrl(Runtime, expectedUrl);
-  if (!completed || !matches(completed.text) || snapshot.turnIndex !== (await lastTurnIndex())) {
+  if (
+    !completed ||
+    !matches(completed.text) ||
+    snapshot.turnIndex !== (await lastTurnIndex()) ||
+    (previousImageSignature !== undefined &&
+      previousImageSignature !== (await readCompletedImageSignature(Runtime, snapshot.turnIndex)))
+  ) {
     throw new Error(
       "Previous response is not confirmed complete and unchanged; refusing to send a follow-up.",
     );
@@ -839,10 +835,6 @@ async function pollAssistantCompletion(
     const snapshot = await readAssistantSnapshot(Runtime, minTurnIndex, expectedConversationId);
     const normalized = normalizeAssistantSnapshot(snapshot);
     if (normalized) {
-      // Generated-image answers stream no text and mount no action bar; accept immediately.
-      if (isGeneratedImageAssistantAnswer(normalized)) {
-        return normalized;
-      }
       const turnIndex = typeof snapshot?.turnIndex === "number" ? snapshot.turnIndex : null;
       const turnKey =
         typeof minTurnIndex === "number" && turnIndex !== null && turnIndex >= minTurnIndex
@@ -867,6 +859,11 @@ async function pollAssistantCompletion(
         ),
         readThinkingActivity(Runtime),
       ]);
+      const imageAnswer = isGeneratedImageAssistantAnswer(normalized);
+      const imageSignature =
+        imageAnswer && turnIndex !== null
+          ? await readCompletedImageSignature(Runtime, turnIndex)
+          : null;
       const decision = classifyTurnTerminal(
         gate,
         {
@@ -874,9 +871,9 @@ async function pollAssistantCompletion(
           len: normalized.text.length,
           // Fingerprint = turn/message identity + the full text, so a same-length rewrite, a
           // shorter final answer replacing a longer preamble, or a new turn all count as change.
-          contentKey: `${normalized.meta.messageId ?? normalized.meta.turnId ?? ""}::${normalized.text}`,
+          contentKey: `${normalized.meta.messageId ?? normalized.meta.turnId ?? ""}::${normalized.text}::${imageSignature ?? ""}`,
           stopVisible,
-          barVisible,
+          barVisible: imageAnswer ? Boolean(imageSignature) : barVisible,
           strongThinkingActive: thinkingActivity.strong,
           thinkingKnown: thinkingActivity.known,
         },
@@ -1136,6 +1133,37 @@ export function throwIfAssistantUiError(snapshot: AssistantSnapshot | null): voi
       source: "assistant-turn",
     },
   });
+}
+
+/** A loaded preview alone is not terminal evidence; require the current turn's export action. */
+export async function readCompletedImageSignature(
+  Runtime: ChromeClient["Runtime"],
+  turnIndex: number,
+): Promise<string | null> {
+  const { result } = await Runtime.evaluate({
+    expression: `(() => {
+      const turns = ${buildConversationTurnListExpression()};
+      if (turns.length - 1 !== ${turnIndex}) return null;
+      const turn = turns[${turnIndex}];
+      if (!turn || turn.querySelector('[aria-busy="true"], [role="progressbar"]')) return null;
+      const images = Array.from(turn.querySelectorAll('img')).filter(img => {
+        try {
+          const url = new URL(img.src);
+          return url.protocol === 'https:' && !url.port && ['chatgpt.com', 'chat.openai.com'].includes(url.hostname) &&
+            url.pathname === '/backend-api/estuary/content' && (url.searchParams.get('id') || '').startsWith('file_');
+        } catch { return false; }
+      });
+      if (!images.length || images.some(img => !img.complete || !img.naturalWidth || !img.naturalHeight)) return null;
+      const exportReady = Array.from(turn.querySelectorAll('button, [role="button"]')).some(button => {
+        const label = [button.getAttribute('aria-label'), button.getAttribute('title'), button.textContent].filter(Boolean).join(' ');
+        return !button.disabled && button.getAttribute('aria-disabled') !== 'true' &&
+          /download|save image|下载|保存图片|ダウンロード|다운로드/i.test(label) && button.getClientRects().length > 0;
+      });
+      return exportReady ? JSON.stringify(images.map(img => [new URL(img.src).searchParams.get('id'), img.naturalWidth, img.naturalHeight])) : null;
+    })()`,
+    returnByValue: true,
+  });
+  return typeof result?.value === "string" ? result.value : null;
 }
 
 export function isGeneratedImageAssistantAnswer(

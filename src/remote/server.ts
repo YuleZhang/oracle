@@ -17,7 +17,11 @@ import { resolveBrowserConfig, resolveBrowserNoFocus } from "../browser/config.j
 import { RunSlots } from "./runSlots.js";
 import { ConversationTabs } from "./conversationTabs.js";
 import { extractStableConversationIdFromUrl } from "../browser/conversationUrl.js";
-import { readChatGptConversation, type ConversationRead } from "../browser/readConversation.js";
+import {
+  readChatGptConversation,
+  closeChatGptConversation,
+  type ConversationRead,
+} from "../browser/readConversation.js";
 import { resolveAttachRunningConnection } from "../browser/attachRunning.js";
 export { RunSlots } from "./runSlots.js";
 import { loadUserConfig } from "../config.js";
@@ -79,7 +83,12 @@ export interface RemoteServerOptions {
 
 interface RemoteServerDeps {
   runBrowser?: typeof runBrowserMode;
-  readConversation?: (url: string, preferredTargetId?: string) => Promise<ConversationRead>;
+  readConversation?: (
+    url: string,
+    preferredTargetId?: string,
+    options?: Parameters<typeof readChatGptConversation>[3],
+  ) => Promise<ConversationRead>;
+  closeConversation?: typeof closeChatGptConversation;
   /** Test-only cap. Operators always use the fixed request-body constant. */
   maxRequestBodyBytes?: number;
 }
@@ -187,13 +196,17 @@ export async function createRemoteServer(
   const conversationTabs = new ConversationTabs();
   const readConversation =
     deps.readConversation ??
-    (async (url: string, preferredTargetId?: string) => {
+    (async (
+      url: string,
+      preferredTargetId?: string,
+      readOptions?: Parameters<typeof readChatGptConversation>[3],
+    ) => {
       if (hostBrowserConfig.attachRunning) {
         const endpoint = await resolveAttachRunningConnection(
           hostBrowserConfig,
           logger as BrowserLogger,
         );
-        return readChatGptConversation(url, endpoint, preferredTargetId);
+        return readChatGptConversation(url, endpoint, preferredTargetId, readOptions);
       }
       const endpoint = hostBrowserConfig.remoteChrome ?? {
         host: "127.0.0.1",
@@ -207,6 +220,7 @@ export async function createRemoteServer(
         url,
         { host: endpoint.host, port: endpoint.port },
         preferredTargetId,
+        readOptions,
       );
     });
 
@@ -344,18 +358,18 @@ export async function createRemoteServer(
       ) as RemoteRunPayload;
       if (
         !payload ||
-        (payload.operation !== undefined && !["read", "send"].includes(payload.operation))
+        (payload.operation !== undefined && !["read", "send", "close"].includes(payload.operation))
       )
         throw new Error("Invalid operation");
-      if (payload.operation === "read") {
+      if (payload.operation === "read" || payload.operation === "close") {
         if (
           payload.prompt?.trim() ||
           payload.attachments?.length ||
           payload.fallbackSubmission ||
           payload.options?.followUpPrompts?.length ||
-          payload.options?.imageOutputRequested
+          (payload.operation === "close" && payload.options?.imageOutputRequested)
         )
-          throw new Error("Read requests cannot submit prompts or attachments");
+          throw new Error("Read/close requests cannot submit prompts or attachments");
         payload.prompt = "";
       } else if (typeof payload.prompt !== "string" || !payload.prompt.trim())
         throw new Error("Missing prompt");
@@ -452,14 +466,35 @@ export async function createRemoteServer(
       const conversationUrl = retainConversation
         ? payload.browserConfig?.resumeConversationUrl
         : undefined;
-      if (payload.operation === "read" && !conversationUrl)
+      if ((payload.operation === "read" || payload.operation === "close") && !conversationUrl)
         throw new Error("Reading requires a ChatGPT conversation URL.");
       conversationLease = retainConversation
         ? conversationTabs.acquire(conversationUrl, payload.operation)
         : undefined;
       let liveTarget = conversationLease?.target;
+      let previousImageSignature: string | undefined;
       if (conversationUrl) {
-        const observed = await readConversation(conversationUrl, liveTarget?.chromeTargetId);
+        if (payload.operation === "close" && !liveTarget?.ownedRecoveryTarget)
+          throw new Error(
+            "This service has no ownership record for the conversation tab; borrowed or unknown tabs are preserved.",
+          );
+        const observed = await readConversation(conversationUrl, liveTarget?.chromeTargetId, {
+          recover: payload.operation !== "close",
+          noFocus: hostBrowserConfig.noFocus,
+          imageOutputPath:
+            payload.operation === "read" && payload.options.imageOutputRequested
+              ? path.join(resolveSessionArtifactsDir(`conversation-${runId}`), "generated.png")
+              : undefined,
+          onCreated: (owned) =>
+            conversationLease!.remember({
+              chromeTargetId: owned.targetId,
+              chromeHost: owned.host,
+              chromePort: owned.port,
+              chromeBrowserWSEndpoint: owned.browserWSEndpoint,
+              tabUrl: conversationUrl,
+              ownedRecoveryTarget: owned,
+            }),
+        });
         const runtime = {
           chromeTargetId: observed.targetId,
           chromeHost: observed.host,
@@ -467,25 +502,72 @@ export async function createRemoteServer(
           chromeBrowserWSEndpoint: observed.browserWSEndpoint,
           tabUrl: observed.url,
           conversationId: observed.conversationId,
+          ownedRecoveryTarget:
+            observed.ownedTarget ??
+            (liveTarget?.chromeTargetId === observed.targetId
+              ? liveTarget?.ownedRecoveryTarget
+              : undefined),
         };
+        if (payload.operation === "close") {
+          await (deps.closeConversation ?? closeChatGptConversation)(
+            conversationUrl,
+            liveTarget!.ownedRecoveryTarget!,
+            observed,
+            liveTarget?.savedImages,
+            hostBrowserConfig.noFocus,
+          );
+          conversationLease!.forget();
+          sendEvent({
+            type: "result",
+            result: {
+              answerText: "Conversation tab closed.",
+              answerMarkdown: "Conversation tab closed.",
+              tookMs: Date.now() - runStartedAt,
+              answerTokens: 0,
+              answerChars: 24,
+              tabUrl: observed.url,
+              conversationClosed: true,
+            },
+          });
+          return;
+        }
         if (payload.operation === "read") {
+          const artifacts = await registerRemoteArtifacts({
+            runId,
+            result: {
+              answerText: observed.lastAssistantText,
+              answerMarkdown: observed.lastAssistantText,
+              tookMs: 0,
+              answerTokens: 0,
+              answerChars: 0,
+              savedImages: observed.savedImages,
+            },
+            artifactRegistry,
+            logger,
+          });
+          for (const artifact of artifacts.descriptors)
+            sendEvent({ type: "artifact-ready", runId, artifact });
           conversationLease!.remember(
             runtime,
             observed.completionVerified,
             observed.lastAssistantText,
+            observed.savedImages,
           );
           sendEvent({
             type: "result",
-            result: sanitizeResult({
-              answerText: observed.lastAssistantText,
-              answerMarkdown: observed.lastAssistantMarkdown ?? observed.lastAssistantText,
-              tookMs: Date.now() - runStartedAt,
-              answerTokens: 0,
-              answerChars: observed.lastAssistantText.length,
-              tabUrl: observed.url,
-              conversationId: observed.conversationId,
-              conversation: observed,
-            }),
+            result: sanitizeResult(
+              {
+                answerText: observed.lastAssistantText,
+                answerMarkdown: observed.lastAssistantMarkdown ?? observed.lastAssistantText,
+                tookMs: Date.now() - runStartedAt,
+                answerTokens: 0,
+                answerChars: observed.lastAssistantText.length,
+                tabUrl: observed.url,
+                conversationId: observed.conversationId,
+                conversation: observed,
+              },
+              artifacts.warnings,
+            ),
           });
           return;
         }
@@ -493,9 +575,12 @@ export async function createRemoteServer(
           throw new Error(
             "Previous response is not confirmed complete; read the conversation before replying.",
           );
+        previousImageSignature = observed.imageSignature;
         liveTarget = {
           ...runtime,
-          answerText: liveTarget?.answerText ?? observed.lastAssistantText,
+          answerText: observed.images?.length
+            ? observed.lastAssistantText
+            : (liveTarget?.answerText ?? observed.lastAssistantText),
         };
         conversationLease!.remember(runtime);
       }
@@ -636,7 +721,11 @@ export async function createRemoteServer(
             : {}),
         },
         reuseConversationTab: liveTarget
-          ? { previousAnswerText: liveTarget.answerText }
+          ? {
+              previousAnswerText: liveTarget.answerText,
+              previousImageSignature,
+              ownedTarget: liveTarget.ownedRecoveryTarget,
+            }
           : undefined,
         runtimeHintCb: conversationLease ? (hint) => conversationLease!.remember(hint) : undefined,
         signal,
@@ -653,7 +742,7 @@ export async function createRemoteServer(
       });
 
       signal?.throwIfAborted();
-      conversationLease?.remember(result, true, result.answerText);
+      conversationLease?.remember(result, true, result.answerText, result.savedImages);
       const artifactRegistration = await registerRemoteArtifacts({
         runId,
         result,
@@ -1270,8 +1359,16 @@ function sanitizeResult(
   };
   return {
     conversation: result.conversation
-      ? { ...result.conversation, host: undefined, port: undefined, browserWSEndpoint: undefined }
+      ? {
+          ...result.conversation,
+          host: undefined,
+          port: undefined,
+          browserWSEndpoint: undefined,
+          ownedTarget: undefined,
+          savedImages: undefined,
+        }
       : undefined,
+    conversationClosed: result.conversationClosed,
     answerText: sanitizeAnswer(result.answerText) ?? "",
     answerMarkdown: sanitizeAnswer(result.answerMarkdown) ?? "",
     answerHtml: sanitizeAnswer(result.answerHtml),

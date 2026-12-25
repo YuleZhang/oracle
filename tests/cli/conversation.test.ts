@@ -61,3 +61,12 @@ test("an empty explicit prompt cannot silently turn into a read", async () => {
   expect(readConversation).not.toHaveBeenCalled();
   expect(runBrowser).not.toHaveBeenCalled();
 });
+
+test.each([
+  { prompt: "reply", close: true },
+  { generateImage: "image.png", close: true },
+])("close refuses combined mutations before contacting the bridge: %j", async (options) => {
+  await expect(executeConversation(url, options)).rejects.toThrow("--close cannot");
+  expect(readConversation).not.toHaveBeenCalled();
+  expect(runBrowser).not.toHaveBeenCalled();
+});

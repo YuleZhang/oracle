@@ -1,3 +1,4 @@
+import type { SavedBrowserImage } from "../browser/types.js";
 import type { BrowserRuntimeMetadata } from "../sessionManager.js";
 import { extractStableConversationIdFromUrl } from "../browser/conversationUrl.js";
 
@@ -7,7 +8,10 @@ export function conversationKey(url: string): string {
   if (
     parsed.protocol !== "https:" ||
     !["chatgpt.com", "chat.openai.com"].includes(parsed.hostname) ||
-    !id
+    !id ||
+    parsed.username ||
+    parsed.password ||
+    parsed.port
   ) {
     throw new Error("Conversation tab reuse requires an HTTPS ChatGPT conversation URL.");
   }
@@ -18,11 +22,16 @@ export function conversationKey(url: string): string {
 export class ConversationTabs {
   private readonly tabs = new Map<
     string,
-    { runtime: BrowserRuntimeMetadata; ready: boolean; answerText: string }
+    {
+      runtime: BrowserRuntimeMetadata;
+      ready: boolean;
+      answerText: string;
+      savedImages?: SavedBrowserImage[];
+    }
   >();
   private readonly active = new Set<string>();
 
-  acquire(url?: string | null, operation: "read" | "send" = "send") {
+  acquire(url?: string | null, operation: "read" | "send" | "close" = "send") {
     const held = new Set<string>();
     const claim = (id: string) => {
       if (held.has(id)) return;
@@ -31,25 +40,32 @@ export class ConversationTabs {
       this.active.add(id);
       held.add(id);
     };
-    let target: (BrowserRuntimeMetadata & { answerText: string }) | undefined;
+    let target:
+      | (BrowserRuntimeMetadata & { answerText: string; savedImages?: SavedBrowserImage[] })
+      | undefined;
     if (url) {
       const id = conversationKey(url);
       if (this.active.has(id))
         throw new Error("This conversation already has an active run; wait before following up.");
       const entry = this.tabs.get(id);
-      if (entry && !entry.ready && operation === "send")
+      if (entry && !entry.ready && operation !== "read")
         throw new Error(
           "The previous conversation run is incomplete or ambiguous; read the conversation before submitting another prompt.",
         );
       claim(id);
       if (entry) {
-        target = { ...entry.runtime, answerText: entry.answerText };
+        target = { ...entry.runtime, answerText: entry.answerText, savedImages: entry.savedImages };
         if (operation === "send") entry.ready = false;
       }
     }
     return {
       target,
-      remember: (runtime: BrowserRuntimeMetadata, ready = false, answerText = "") => {
+      remember: (
+        runtime: BrowserRuntimeMetadata,
+        ready = false,
+        answerText = "",
+        savedImages?: SavedBrowserImage[],
+      ) => {
         if (!runtime.tabUrl || !runtime.chromeTargetId || !runtime.chromePort) return;
         let id: string;
         try {
@@ -58,7 +74,21 @@ export class ConversationTabs {
           return;
         }
         claim(id);
-        this.tabs.set(id, { runtime: { ...runtime }, ready, answerText });
+        const previous = this.tabs.get(id);
+        const ownedRecoveryTarget =
+          runtime.ownedRecoveryTarget ??
+          (previous?.runtime.chromeTargetId === runtime.chromeTargetId
+            ? previous.runtime.ownedRecoveryTarget
+            : undefined);
+        this.tabs.set(id, {
+          runtime: { ...runtime, ownedRecoveryTarget },
+          ready,
+          answerText,
+          savedImages: savedImages ?? previous?.savedImages,
+        });
+      },
+      forget: () => {
+        for (const id of held) this.tabs.delete(id);
       },
       release: () => {
         for (const id of held) this.active.delete(id);

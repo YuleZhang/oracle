@@ -22,6 +22,7 @@ test("conversation CLI reads and replies over one authenticated endpoint with cl
       JSON.stringify({
         type: "result",
         result: {
+          conversationClosed: payload.operation === "close" ? true : undefined,
           answerText: "answer",
           answerMarkdown: "answer",
           conversation:
@@ -35,7 +36,7 @@ test("conversation CLI reads and replies over one authenticated endpoint with cl
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address() as { port: number };
   try {
-    for (const extra of [[], ["-p", "continue"]]) {
+    for (const extra of [[], ["-p", "continue"], ["--close"]]) {
       const { stdout } = await promisify(execFile)(
         process.execPath,
         [
@@ -64,6 +65,7 @@ test("conversation CLI reads and replies over one authenticated endpoint with cl
     ).toEqual([
       ["read", "", url],
       ["send", "continue", url],
+      ["close", "", url],
     ]);
   } finally {
     await new Promise<void>((resolve, reject) =>

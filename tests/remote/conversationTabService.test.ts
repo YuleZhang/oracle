@@ -3,6 +3,10 @@ import { createRemoteServer } from "../../src/remote/server.js";
 import { createRemoteBrowserExecutor } from "../../src/remote/client.js";
 import type { ConversationRead } from "../../src/browser/readConversation.js";
 import type { BrowserRunOptions } from "../../src/browser/types.js";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { setOracleHomeDirOverrideForTest } from "../../src/oracleHome.js";
 
 const url = "https://chatgpt.com/g/project/c/retained-thread";
 const result = {
@@ -45,6 +49,93 @@ const snapshot = {
   historyScope: "rendered",
   messages: [{ role: "assistant", text: result.answerText }],
 } satisfies ConversationRead;
+
+test("reading completed images transfers files and retains host ownership for cleanup", async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "oracle-conversation-image-"));
+  setOracleHomeDirOverrideForTest(home);
+  const output = path.join(home, "client-image.png");
+  const bytes = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=",
+    "base64",
+  );
+  const owned = {
+    host: "127.0.0.1",
+    port: 9223,
+    targetId: snapshot.targetId,
+    claimId: "host-secret-claim",
+  };
+  const image = {
+    url: "https://chatgpt.com/backend-api/estuary/content?id=file_image",
+    fileId: "file_image",
+  };
+  let savedImages: NonNullable<ConversationRead["savedImages"]> = [];
+  const closeConversation = vi.fn(async () => {});
+  const runBrowser = vi.fn();
+  const server = await createRemoteServer(
+    { host: "127.0.0.1", port: 0, token: "image-read", logger: () => {} },
+    {
+      runBrowser,
+      closeConversation,
+      readConversation: async (_url, _target, options) => {
+        if (options?.imageOutputPath) {
+          await mkdir(path.dirname(options.imageOutputPath), { recursive: true });
+          await writeFile(options.imageOutputPath, bytes);
+          savedImages = [
+            {
+              ...image,
+              kind: "image",
+              path: options.imageOutputPath,
+              mimeType: "image/png",
+              sizeBytes: bytes.length,
+            },
+          ];
+        }
+        return {
+          ...snapshot,
+          images: [image],
+          imageSignature: "file_image:complete",
+          ownedTarget: owned,
+          savedImages,
+        };
+      },
+    },
+  );
+  const execute = createRemoteBrowserExecutor({
+    host: `127.0.0.1:${server.port}`,
+    token: "image-read",
+  });
+  try {
+    const read = await execute({
+      operation: "read",
+      prompt: "",
+      config: { resumeConversationUrl: url },
+      generateImagePath: output,
+    });
+    expect(read.conversation?.completionVerified).toBe(true);
+    expect(read.savedImages?.[0]?.path).toBe(output);
+    expect(await readFile(output)).toEqual(bytes);
+    expect(JSON.stringify(read)).not.toContain(savedImages[0].path);
+    expect(JSON.stringify(read)).not.toContain(owned.claimId);
+    expect(read.conversation?.savedImages).toBeUndefined();
+    await execute({ operation: "read", prompt: "", config: { resumeConversationUrl: url } });
+    expect(
+      (await execute({ operation: "close", prompt: "", config: { resumeConversationUrl: url } }))
+        .conversationClosed,
+    ).toBe(true);
+    expect(closeConversation).toHaveBeenCalledWith(
+      url,
+      owned,
+      expect.anything(),
+      savedImages,
+      undefined,
+    );
+    expect(runBrowser).not.toHaveBeenCalled();
+  } finally {
+    await server.close();
+    setOracleHomeDirOverrideForTest(null);
+    await rm(home, { recursive: true, force: true });
+  }
+});
 
 test("bridge reuses only its retained target and keeps it open across requests", async () => {
   const calls: BrowserRunOptions[] = [];
@@ -292,6 +383,157 @@ test("different project conversations resolve to their own pages", async () => {
       "second-task-target",
       snapshot.targetId,
     ]);
+  } finally {
+    await server.close();
+  }
+});
+
+test("ownership survives follow-ups and reads until explicit task cleanup", async () => {
+  const owned = {
+    host: "127.0.0.1",
+    port: 9223,
+    targetId: result.chromeTargetId,
+    claimId: "host-claim",
+  };
+  const runBrowser = vi.fn(async (options: BrowserRunOptions) => {
+    if (options.prompt === "reply")
+      expect(options.reuseConversationTab?.ownedTarget).toEqual(owned);
+    return { ...result, ownedRecoveryTarget: owned };
+  });
+  const closeConversation = vi.fn(async () => {});
+  const server = await createRemoteServer(
+    { host: "127.0.0.1", port: 0, token: "close-test", logger: () => {} },
+    { runBrowser, readConversation: async () => snapshot, closeConversation },
+  );
+  const execute = createRemoteBrowserExecutor({
+    host: `127.0.0.1:${server.port}`,
+    token: "close-test",
+  });
+  try {
+    await execute({ prompt: "first" });
+    await execute({ prompt: "reply", config: { resumeConversationUrl: url } });
+    const read = await execute({
+      operation: "read",
+      prompt: "",
+      config: { resumeConversationUrl: url },
+    });
+    expect(read.conversation?.ownedTarget).toBeUndefined();
+    expect(closeConversation).not.toHaveBeenCalled();
+    const closed = await execute({
+      operation: "close",
+      prompt: "",
+      config: { resumeConversationUrl: url },
+    });
+    expect(closed.conversationClosed).toBe(true);
+    expect(closeConversation).toHaveBeenCalledWith(url, owned, snapshot, undefined, undefined);
+    await expect(
+      execute({ operation: "close", prompt: "", config: { resumeConversationUrl: url } }),
+    ).rejects.toThrow("no ownership record");
+    expect(runBrowser).toHaveBeenCalledTimes(2);
+  } finally {
+    await server.close();
+  }
+});
+
+test("restored history is owned but an adopted existing tab remains borrowed", async () => {
+  const closeConversation = vi.fn(async () => {});
+  const owned = {
+    host: "127.0.0.1",
+    port: 9223,
+    targetId: snapshot.targetId,
+    claimId: "recovered",
+  };
+  const readConversation = vi.fn(async () => snapshot as ConversationRead);
+  const server = await createRemoteServer(
+    { host: "127.0.0.1", port: 0, token: "restore-test", logger: () => {} },
+    { runBrowser: vi.fn(), readConversation, closeConversation },
+  );
+  const execute = createRemoteBrowserExecutor({
+    host: `127.0.0.1:${server.port}`,
+    token: "restore-test",
+  });
+  try {
+    await execute({ operation: "read", prompt: "", config: { resumeConversationUrl: url } });
+    await expect(
+      execute({ operation: "close", prompt: "", config: { resumeConversationUrl: url } }),
+    ).rejects.toThrow("no ownership record");
+    readConversation.mockResolvedValueOnce({ ...snapshot, ownedTarget: owned });
+    await execute({ operation: "read", prompt: "", config: { resumeConversationUrl: url } });
+    await execute({ operation: "close", prompt: "", config: { resumeConversationUrl: url } });
+    expect(closeConversation).toHaveBeenCalledOnce();
+    expect(readConversation).toHaveBeenLastCalledWith(
+      url,
+      snapshot.targetId,
+      expect.objectContaining({ recover: false }),
+    );
+  } finally {
+    await server.close();
+  }
+});
+
+test("a failed cleanup keeps ownership for a later explicit retry", async () => {
+  const owned = {
+    host: "127.0.0.1",
+    port: 9223,
+    targetId: snapshot.targetId,
+    claimId: "recovered",
+  };
+  const closeConversation = vi
+    .fn()
+    .mockRejectedValueOnce(new Error("still generating"))
+    .mockResolvedValueOnce(undefined);
+  const server = await createRemoteServer(
+    { host: "127.0.0.1", port: 0, token: "retry-close", logger: () => {} },
+    { readConversation: async () => ({ ...snapshot, ownedTarget: owned }), closeConversation },
+  );
+  const execute = createRemoteBrowserExecutor({
+    host: `127.0.0.1:${server.port}`,
+    token: "retry-close",
+  });
+  try {
+    await execute({ operation: "read", prompt: "", config: { resumeConversationUrl: url } });
+    await expect(
+      execute({ operation: "close", prompt: "", config: { resumeConversationUrl: url } }),
+    ).rejects.toThrow("still generating");
+    expect(
+      (await execute({ operation: "close", prompt: "", config: { resumeConversationUrl: url } }))
+        .conversationClosed,
+    ).toBe(true);
+  } finally {
+    await server.close();
+  }
+});
+
+test("image follow-ups compare webpage evidence rather than the exported file notice", async () => {
+  const runBrowser = vi.fn(async () => ({
+    ...result,
+    answerText: "Generated image. Saved to: host/image.png",
+  }));
+  const imageSnapshot = {
+    ...snapshot,
+    lastAssistantText: "Generated image.",
+    images: [{ url: "image-url" }],
+    imageSignature: "image-one",
+  };
+  const server = await createRemoteServer(
+    { host: "127.0.0.1", port: 0, token: "image-continue", logger: () => {} },
+    { runBrowser, readConversation: async () => imageSnapshot },
+  );
+  const execute = createRemoteBrowserExecutor({
+    host: `127.0.0.1:${server.port}`,
+    token: "image-continue",
+  });
+  try {
+    await execute({ prompt: "first" });
+    await execute({ prompt: "adjust the image", config: { resumeConversationUrl: url } });
+    expect(runBrowser).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        reuseConversationTab: expect.objectContaining({
+          previousAnswerText: "Generated image.",
+          previousImageSignature: "image-one",
+        }),
+      }),
+    );
   } finally {
     await server.close();
   }

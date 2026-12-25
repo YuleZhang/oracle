@@ -18,7 +18,7 @@ export interface RemoteAttachmentPayload {
 }
 
 export interface RemoteRunPayload {
-  operation?: "read" | "send";
+  operation?: "read" | "send" | "close";
   prompt: string;
   attachments: RemoteAttachmentPayload[];
   fallbackSubmission?: {

@@ -1186,7 +1186,7 @@ async function runBrowserModeInternal(
         client = cancellation.client(connection.client);
         isolatedTargetId = connection.targetId ?? null;
         ownsTarget = Boolean(connection.targetId);
-        if (connection.targetId && (!config.keepBrowser || options.closeOwnedTabOnComplete)) {
+        if (connection.targetId) {
           ownedRecoveryTarget = {
             host: chromeHost,
             port: chrome.port,
@@ -2955,6 +2955,12 @@ async function runRemoteBrowserMode(
       lastUrl = attached.tab.url || lastUrl;
       attachedExistingTab = true;
       ownsTarget = false;
+      if (options.reuseConversationTab?.ownedTarget?.targetId === remoteTargetId) {
+        ownedRecoveryTarget = {
+          ...options.reuseConversationTab.ownedTarget,
+          claimId: targetClaimId,
+        };
+      }
       logger(
         `Attached to existing remote ChatGPT tab ${attached.targetId}${attached.tab.url ? ` (${attached.tab.url})` : ""}`,
       );
@@ -2971,7 +2977,7 @@ async function runRemoteBrowserMode(
       client = cancellation.client(connection.client);
       remoteTargetId = connection.targetId ?? null;
       ownsTarget = Boolean(connection.targetId);
-      if (connection.targetId && (!config.keepBrowser || options.closeOwnedTabOnComplete)) {
+      if (connection.targetId) {
         ownedRecoveryTarget = {
           host,
           port,
@@ -3129,12 +3135,14 @@ async function runRemoteBrowserMode(
       );
     }
     let retainedPreviousAnswer = options.reuseConversationTab?.previousAnswerText;
+    let retainedImageSignature = options.reuseConversationTab?.previousImageSignature;
     const submitOnce = async (prompt: string, submissionAttachments: BrowserAttachment[]) => {
       if (retainedPreviousAnswer !== undefined) {
         await assertRetainedConversationReady(
           Runtime,
           config.resumeConversationUrl ?? "",
           retainedPreviousAnswer,
+          retainedImageSignature,
         );
       }
       await claimBrowserTarget(Runtime, targetClaimId);
@@ -3612,7 +3620,10 @@ async function runRemoteBrowserMode(
           turnAnswerMarkdown = bestText;
         }
       }
-      if (options.reuseConversationTab) retainedPreviousAnswer = turnAnswerText;
+      if (options.reuseConversationTab) {
+        retainedPreviousAnswer = turnAnswerText;
+        retainedImageSignature = undefined;
+      }
       answerMessageId = turnAnswer.meta.messageId ?? undefined;
       return {
         label,

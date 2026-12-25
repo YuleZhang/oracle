@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Serve: retain ChatGPT conversation pages and reuse them by URL across reads, replies, and service restarts. `oracle conversation <url>` reads history over the existing bridge; add `-p` to reply. Session harvest/live reads use the same bridge, with completion checks and same-conversation exclusion before follow-ups.
+- Serve: read and reply to ChatGPT conversations over the existing bridge, restore missing history in dedicated pages, and retain tab ownership across requests. `oracle conversation <url> --close` finishes a task without closing borrowed pages; `--generate-image` saves completed images. Follow-ups and cleanup verify current-turn completion, with decoded-image/export evidence and saved-file checks for image tasks.
 - Refresh compatible cookie, rendering, OpenAI, Chrome protocol, lint, and test dependencies while retaining the Gemini API version and Node 24 runtime floor.
 
 ## 0.23.1 - 2026-11-15

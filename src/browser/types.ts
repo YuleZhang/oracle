@@ -149,9 +149,13 @@ export interface BrowserAutomationConfig {
 
 export interface BrowserRunOptions {
   /** Read and send share the remote conversation transport. */
-  operation?: "read" | "send";
+  operation?: "read" | "send" | "close";
   /** Host-selected retained target: verify it in place; never navigate or create a replacement. */
-  reuseConversationTab?: { previousAnswerText: string };
+  reuseConversationTab?: {
+    previousAnswerText: string;
+    previousImageSignature?: string;
+    ownedTarget?: BrowserRunResult["ownedRecoveryTarget"];
+  };
   prompt: string;
   /** Canonical model key, separate from a provider-specific picker label. */
   model?: string;
@@ -217,6 +221,7 @@ export interface BrowserArchiveResult {
 
 export interface BrowserRunResult {
   conversation?: ConversationRead;
+  conversationClosed?: boolean;
   /**
    * The no-focus setting a remote host actually ran with. Informational only: the caller records
    * it in the session, and a host never accepts it back as a client setting.
