@@ -9,6 +9,7 @@ import type {
   SessionArtifact,
 } from "../sessionStore.js";
 import type { ThinkingTimeLevel } from "../oracle/types.js";
+import type { ConversationRead } from "./readConversation.js";
 
 export type ChromeClient = Awaited<ReturnType<typeof CDP>>;
 export type CookieParam = Protocol.Network.CookieParam;
@@ -145,6 +146,14 @@ export interface BrowserAutomationConfig extends BrowserPreferences {
 }
 
 export interface BrowserRunOptions {
+  /** Read and send share the remote conversation transport. */
+  operation?: "read" | "send" | "close";
+  /** Host-selected retained target: verify it in place; never navigate or create a replacement. */
+  reuseConversationTab?: {
+    previousAnswerText: string;
+    previousImageSignature?: string;
+    ownedTarget?: BrowserRunResult["ownedRecoveryTarget"];
+  };
   prompt: string;
   /** Canonical model key, separate from a provider-specific picker label. */
   model?: string;
@@ -201,6 +210,8 @@ export interface BrowserArchiveResult {
 }
 
 export interface BrowserRunResult extends BrowserRuntimeMetadata {
+  conversation?: ConversationRead;
+  conversationClosed?: boolean;
   /**
    * The no-focus setting a remote host actually ran with. Informational only: the caller records
    * it in the session, and a host never accepts it back as a client setting.
@@ -209,6 +220,8 @@ export interface BrowserRunResult extends BrowserRuntimeMetadata {
   answerText: string;
   answerMarkdown: string;
   answerHtml?: string;
+  lastAssistantText?: string;
+  lastAssistantImageSignature?: string;
   artifacts?: SessionArtifact[];
   generatedImages?: BrowserGeneratedImage[];
   savedImages?: SavedBrowserImage[];

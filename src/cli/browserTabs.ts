@@ -24,6 +24,9 @@ import { resolveOutputPath } from "./writeOutputPath.js";
 import { persistBrowserHarvest } from "./harvestIntegrity.js";
 import { completeOwnedBrowserHarvest } from "./recoveredBrowserHarvest.js";
 import type { BrowserHarvestIntegrity } from "../sessionManager.js";
+import { loadUserConfig } from "../config.js";
+import { resolveRemoteServiceConfig } from "../remote/remoteServiceConfig.js";
+import { executeConversation } from "./conversation.js";
 
 const LIVE_POLL_MS = 2000;
 const DEFAULT_STALL_THRESHOLD_MS = 60_000;
@@ -338,6 +341,50 @@ export async function harvestSessionBrowserOutput(
   if (!meta) {
     throw new Error(`No session found with ID ${sessionId}.`);
   }
+  const { config: userConfig } = await loadUserConfig();
+  const remote = resolveRemoteServiceConfig({ userConfig });
+  if (remote.host) {
+    if (options.browserTabRef)
+      throw new Error("Use oracle conversation <url> to select a conversation through the bridge.");
+    const url =
+      meta.browser?.runtime?.tabUrl ??
+      meta.browser?.config?.resumeConversationUrl ??
+      meta.options?.browserResumeConversationUrl;
+    if (!url)
+      throw new Error(
+        "This session has no conversation URL; use oracle conversation <url> to inspect the existing page.",
+      );
+    const result = await executeConversation(url);
+    const observed = result.conversation!;
+    // An ambiguous send may not belong to the latest webpage turn. Return the read,
+    // but do not mark the session successful or retire its tab on that evidence.
+    const sessionAnswerVerified =
+      observed.completionVerified &&
+      harvestMatchesSessionPrompt(
+        observed,
+        meta.browser?.runtime?.submittedPromptHash ?? undefined,
+      ) &&
+      typeof meta.browser?.runtime?.submittedPromptHash === "string";
+    if (sessionAnswerVerified) {
+      await persistBrowserHarvest(sessionId, observed);
+    }
+    if (options.writeOutputPath) {
+      if (!sessionAnswerVerified)
+        throw new Error(
+          "Cannot write unverified session output; inspect oracle conversation <url> instead.",
+        );
+      await maybeWriteHarvestOutput(
+        options.writeOutputPath,
+        meta.cwd ?? process.cwd(),
+        result.answerMarkdown,
+      );
+    }
+    if (!options.quietOutput)
+      console.log(
+        `Session completion verified: ${sessionAnswerVerified}\n${result.answerMarkdown}`,
+      );
+    return observed;
+  }
   const recordedEndpoint = await sessionBrowserEndpoint(meta);
   const initialEndpoint = recordedEndpoint ?? {
     host: DEFAULT_REMOTE_CHROME_HOST,
@@ -410,6 +457,65 @@ export async function liveTailSessionBrowserOutput(
   const meta = await sessionStore.readSession(sessionId);
   if (!meta) {
     throw new Error(`No session found with ID ${sessionId}.`);
+  }
+  const { config: userConfig } = await loadUserConfig();
+  if (resolveRemoteServiceConfig({ userConfig }).host) {
+    const stallThresholdMs = options.stallThresholdMs ?? DEFAULT_STALL_THRESHOLD_MS;
+    let unchangedSince = Date.now();
+    let lastText: string | undefined;
+    while (true) {
+      let observed: ChatGptTabSummary;
+      try {
+        observed = await harvestSessionBrowserOutput(sessionId, {
+          ...options,
+          writeOutputPath: undefined,
+          quietOutput: true,
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const busy = [
+          "busy",
+          "queue_full",
+          "This conversation already has an active run; wait before following up.",
+        ].includes(message);
+        if (!busy || Date.now() - unchangedSince >= stallThresholdMs) throw error;
+        await new Promise((resolve) => setTimeout(resolve, LIVE_POLL_MS));
+        continue;
+      }
+      const text = observed.lastAssistantMarkdown ?? observed.lastAssistantText;
+      if (text !== lastText) {
+        lastText = text;
+        unchangedSince = Date.now();
+        console.log(
+          `[${new Date().toISOString()}] state=${observed.state} snippet=${snippet(text, 160)}`,
+        );
+      }
+      if (observed.state === "completed") {
+        const latestMeta = await sessionStore.readSession(sessionId);
+        const fingerprint = latestMeta?.browser?.runtime?.submittedPromptHash;
+        if (typeof fingerprint !== "string" && Date.now() - unchangedSince < stallThresholdMs) {
+          await new Promise((resolve) => setTimeout(resolve, LIVE_POLL_MS));
+          continue;
+        }
+        if (typeof fingerprint !== "string" || !harvestMatchesSessionPrompt(observed, fingerprint))
+          throw new Error(
+            "Completed webpage response does not match this session; inspect oracle conversation <url> instead.",
+          );
+        if (options.writeOutputPath)
+          await maybeWriteHarvestOutput(
+            options.writeOutputPath,
+            latestMeta?.cwd ?? process.cwd(),
+            text,
+          );
+        console.log(`state=completed\n${text}`);
+        return observed;
+      }
+      if (Date.now() - unchangedSince >= stallThresholdMs) {
+        console.log(`state=stalled\n${text}`);
+        return { ...observed, state: "stalled" };
+      }
+      await new Promise((resolve) => setTimeout(resolve, LIVE_POLL_MS));
+    }
   }
   const recordedEndpoint = await sessionBrowserEndpoint(meta);
   let endpoint = recordedEndpoint ?? {

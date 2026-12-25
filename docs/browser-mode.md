@@ -409,6 +409,34 @@ oracle serve --host 127.0.0.1 --browser-attach-running --remote-chrome 127.0.0.1
 
 These are **host settings**: `browser.attachRunning`, `browser.remoteChrome`, and `browser.approvalWaitMs` in the service host configuration also apply. Explicit flags override configuration; `ORACLE_BROWSER_APPROVAL_WAIT` overrides the configured wait unless the flag is supplied. Attach-running mode (or a standalone `--remote-chrome` endpoint for classic DevTools HTTP) skips cookie extraction and manual-login Chrome startup. Each run uses the selected browser; service shutdown leaves that browser running. With no attachment settings, the existing dedicated manual-login default remains. Clients cannot override the host endpoint, attach mode, or approval wait. Add `--max-concurrent-runs 2 --max-queued-runs 8` to opt into bounded admission.
 
+The bridge retains ChatGPT conversation pages by default. Use the same bridge connection for reads and replies:
+
+```bash
+oracle conversation 'https://chatgpt.com/c/<conversation-id>'
+oracle conversation 'https://chatgpt.com/c/<conversation-id>' --json
+oracle conversation 'https://chatgpt.com/c/<conversation-id>' -p 'Follow-up question'
+oracle conversation 'https://chatgpt.com/c/<conversation-id>' --generate-image ./result.png
+oracle conversation 'https://chatgpt.com/c/<conversation-id>' --close
+```
+
+An omitted prompt reads the rendered conversation history and reports `completionVerified`; it never sends a message. If its page is missing, the host opens the original URL in a dedicated page and waits for the saved turns to load. It does not navigate another task's page. Recovery failures preserve the new page for inspection. Reads and replies both use `/runs` through the configured `browser.remoteHost` and token. No separate DevTools tunnel is needed. `oracle session <id> --harvest` and `--live` also use this bridge when configured. A verified read does not establish that an ambiguous prior send succeeded; match the recorded submitted user turn before treating it as that session's answer. History is limited to messages rendered by the webpage, which can omit older turns in long conversations.
+
+New tasks use the normal `oracle --engine browser --chatgpt-url <project-url> -p <question>` command. Save each task's resulting conversation URL or Oracle session ID. `oracle --followup <sessionId>` and `oracle conversation <url> -p <question>` reconnect to that conversation's existing page without navigation. Different projects and conversation IDs remain separate; a project URL alone does not identify an existing task. After a service restart, Oracle finds an open matching page by conversation ID instead of relying on its old in-memory registry. Tab ownership records last for the service process: unknown or manually opened pages can be read and continued but are never automatically adopted for closing.
+
+Conversation requests are exclusive even with concurrent admission. Before sending, Oracle requires the previous answer to be complete, unchanged from its captured text, and the latest turn. A changed answer, active generation, failed recovery, or ambiguous failed run stops follow-ups. Read the original conversation to inspect and recapture it; a verified complete read enables a later explicit reply. No prompt is automatically retried.
+
+Each task keeps one dedicated page across its requests. Use `oracle conversation <url> --close` once the entire task is finished; an individual CLI exit is not task completion. The host verifies its creation record, the exact target and conversation, positive completion evidence, and the page claim before closing. Borrowed pages, unknown ownership after a restart, incomplete responses, changed claims, and unverified image files remain open. Chrome, its profile, and the saved ChatGPT conversation are retained. `--close` cannot be combined with a prompt or image output.
+
+Image-only replies require decoded webpage images, a current-turn export action, no active generation/thinking, and stable completion evidence. An image URL or preview alone cannot establish completion. `--generate-image <path>` without a prompt saves the current completed images through the existing artifact transfer; with a prompt it saves the newly generated images. Image IDs, file signatures and expected byte sizes are checked before task cleanup. Request cleanup only after the client reports all files delivered successfully. Missing selectors or artifacts stop the operation; they never trigger another generation request.
+
+Image replies through `oracle conversation` also validate the submitted user turn, exact target, completed image signature and full saved-image set before returning artifacts. If the shared image capture finishes early or saves only part of the result, the command fails and preserves the page. Inspect it with `oracle conversation <url> --json`, then save the completed images with `--generate-image`; do not repeat the generation prompt automatically.
+
+Retained state records the latest assistant turn separately from multi-turn transcripts, including the captured image signature. Changed image replies require an explicit read before another send. Known retained Chrome endpoints are reused from host-owned runtime metadata, including temporary cookie-sync profiles; configured attach-running hosts rediscover the current endpoint after Chrome restarts. Recovering temporary instances after a host restart still requires configuring their live endpoint.
+
+Remote session `--live` polls through temporary busy responses and resets its stall timer when answer content changes. With `--write-output`, it writes only after verifying that the completed answer belongs to the session's submitted user turn.
+
+This is one page per task; generating conversations cannot share a tab by navigating between them during DOM capture. Unique end markers remain useful for automated text reviews. Upgrade both bridge endpoints together; `--reuse-conversation-tabs` is no longer a service option.
+
 Prefer to keep Chrome entirely on the remote Mac (no DevTools tunneling, no manual cookie shuffling)? Use the built-in service:
 
 1. **Start the host**

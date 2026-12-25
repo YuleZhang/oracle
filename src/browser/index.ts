@@ -74,6 +74,9 @@ import { ensureThinkingTime } from "./actions/thinkingTime.js";
 import {
   isGeneratedImageAssistantAnswer,
   throwIfAssistantUiError,
+  assertRetainedConversationUrl,
+  assertRetainedConversationReady,
+  readCompletedImageSignature,
 } from "./actions/assistantResponse.js";
 import {
   finalizeProviderNativeCapture,
@@ -1155,6 +1158,14 @@ function createTurnSubmitter(
     onDispatch: () => void,
   ) => {
     const { Runtime, Page, Input, DOM } = scopedClient;
+    if (context.retainedPreviousAnswer !== undefined) {
+      await assertRetainedConversationReady(
+        Runtime,
+        config.resumeConversationUrl ?? "",
+        context.retainedPreviousAnswer,
+        context.retainedImageSignature,
+      );
+    }
     await claimBrowserTarget(Runtime, targetClaimId);
     const baselineSnapshot = await readAssistantSnapshot(Runtime).catch(() => null);
     const baselineAssistantText =
@@ -1380,6 +1391,8 @@ type TurnContext = {
   logger: BrowserLogger;
   config: ResolvedBrowserConfig;
   options: BrowserRunOptions;
+  retainedPreviousAnswer?: string;
+  retainedImageSignature?: string;
   conversationUrl: () => string | undefined;
   updateConversationHint: ConversationUrlMonitor["update"];
   emitRuntimeHint: () => Promise<void>;
@@ -1703,8 +1716,8 @@ async function captureConversationTurns(
   followUps: string[],
   submitFollowUp: (prompt: string) => Promise<BrowserSubmissionResult>,
 ) {
-  const capture = (submission: BrowserSubmissionResult, prompt: string, label: string) =>
-    withRendererWatchdog(
+  const capture = async (submission: BrowserSubmissionResult, prompt: string, label: string) => {
+    const turn = await withRendererWatchdog(
       context.client,
       Math.max(context.config.timeoutMs, 15_000),
       (client, startWait) =>
@@ -1713,6 +1726,12 @@ async function captureConversationTurns(
         ),
       context.buildRuntimeDiagnostics,
     );
+    if (context.options.reuseConversationTab) {
+      context.retainedPreviousAnswer = turn.answerText;
+      context.retainedImageSignature = undefined;
+    }
+    return turn;
+  };
   const turns = [await capture(initial, promptText, "Initial response")];
   for (const [index, prompt] of followUps.entries()) {
     context.logger(`[browser] Sending follow-up ${index + 1}/${followUps.length}`);
@@ -2058,7 +2077,7 @@ async function runBrowserModeInternal(
         client = cancellation.client(connection.client);
         isolatedTargetId = connection.targetId ?? null;
         ownsTarget = Boolean(connection.targetId);
-        if (connection.targetId && (!config.keepBrowser || options.closeOwnedTabOnComplete)) {
+        if (connection.targetId) {
           ownedRecoveryTarget = {
             host: chromeHost,
             port: chrome.port,
@@ -2495,6 +2514,17 @@ async function runBrowserModeInternal(
       canSaveBrowserDownloadsLocally: true,
       buildRuntimeDiagnostics,
     });
+    const imageSnapshot = imageArtifacts.generatedImages.length
+      ? await readAssistantSnapshot(
+          Runtime,
+          baselineTurns ?? undefined,
+          extractConversationIdFromUrl(context.conversationUrl() ?? ""),
+        )
+      : null;
+    const lastAssistantImageSignature =
+      typeof imageSnapshot?.turnIndex === "number"
+        ? ((await readCompletedImageSignature(Runtime, imageSnapshot.turnIndex)) ?? undefined)
+        : undefined;
     runStatus = "complete";
     const durationMs = Date.now() - startedAt;
     const answerChars = answerText.length;
@@ -2502,6 +2532,8 @@ async function runBrowserModeInternal(
     return {
       answerText,
       answerMarkdown,
+      lastAssistantText: turns.at(-1)?.answerText,
+      lastAssistantImageSignature,
       answerHtml: answerHtml.length > 0 ? answerHtml : undefined,
       artifacts: savedArtifacts,
       providerNativeCapture: providerCapture.summary,
@@ -3157,10 +3189,19 @@ async function runRemoteBrowserMode(
         (attached) => attached.client.close(),
       );
       client = cancellation.client(attached.client);
+      if (options.reuseConversationTab && attached.targetId !== tabRef) {
+        throw new Error("Retained Chrome target is missing; refusing to select another tab.");
+      }
       remoteTargetId = attached.targetId ?? null;
       lastUrl = attached.tab.url || lastUrl;
       attachedExistingTab = true;
       ownsTarget = false;
+      if (options.reuseConversationTab?.ownedTarget?.targetId === remoteTargetId) {
+        ownedRecoveryTarget = {
+          ...options.reuseConversationTab.ownedTarget,
+          claimId: targetClaimId,
+        };
+      }
       logger(
         `Attached to existing remote ChatGPT tab ${attached.targetId}${attached.tab.url ? ` (${attached.tab.url})` : ""}`,
       );
@@ -3177,7 +3218,7 @@ async function runRemoteBrowserMode(
       client = cancellation.client(connection.client);
       remoteTargetId = connection.targetId ?? null;
       ownsTarget = Boolean(connection.targetId);
-      if (connection.targetId && (!config.keepBrowser || options.closeOwnedTabOnComplete)) {
+      if (connection.targetId) {
         ownedRecoveryTarget = {
           host,
           port,
@@ -3224,7 +3265,10 @@ async function runRemoteBrowserMode(
       ],
     });
 
-    if (config.resumeConversationUrl) {
+    if (options.reuseConversationTab) {
+      await assertRetainedConversationUrl(Runtime, config.resumeConversationUrl ?? "");
+      logger("Reusing retained conversation tab without navigation.");
+    } else if (config.resumeConversationUrl) {
       await navigateToChatGPT(Page, Runtime, config.resumeConversationUrl, logger);
     } else if (!attachedExistingTab) {
       await navigateToChatGPT(Page, Runtime, config.url, logger);
@@ -3273,6 +3317,8 @@ async function runRemoteBrowserMode(
       logger,
       options,
       mode: "remote",
+      retainedPreviousAnswer: options.reuseConversationTab?.previousAnswerText,
+      retainedImageSignature: options.reuseConversationTab?.previousImageSignature,
       setConversationUrl: (url) => {
         lastUrl = url;
       },
@@ -3369,6 +3415,17 @@ async function runRemoteBrowserMode(
       canSaveBrowserDownloadsLocally: isLocalChromeHost(host),
       buildRuntimeDiagnostics,
     });
+    const imageSnapshot = imageArtifacts.generatedImages.length
+      ? await readAssistantSnapshot(
+          Runtime,
+          baselineTurns ?? undefined,
+          extractConversationIdFromUrl(context.conversationUrl() ?? ""),
+        )
+      : null;
+    const lastAssistantImageSignature =
+      typeof imageSnapshot?.turnIndex === "number"
+        ? ((await readCompletedImageSignature(Runtime, imageSnapshot.turnIndex)) ?? undefined)
+        : undefined;
     const durationMs = Date.now() - startedAt;
     const answerChars = answerText.length;
     const answerTokens = estimateTokenCount(answerMarkdown);
@@ -3377,6 +3434,8 @@ async function runRemoteBrowserMode(
     return {
       answerText,
       answerMarkdown,
+      lastAssistantText: turns.at(-1)?.answerText,
+      lastAssistantImageSignature,
       answerHtml: answerHtml.length > 0 ? answerHtml : undefined,
       tookMs: durationMs,
       answerTokens,

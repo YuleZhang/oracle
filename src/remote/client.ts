@@ -87,6 +87,7 @@ export function createRemoteBrowserExecutor({ host, token, runOptions }: RemoteE
         );
     }
     const payload: RemoteRunPayload = {
+      operation: options.operation ?? "send",
       prompt: options.prompt,
       attachments: await serializeAttachments(options.attachments ?? []),
       fallbackSubmission: await serializeFallback(options.fallbackSubmission, { host, token }),

@@ -387,6 +387,30 @@ async function fetchGeneratedImageInBrowserContext(
   };
 }
 
+export async function validateSavedGeneratedImages(
+  images: BrowserGeneratedImage[],
+  saved: SavedBrowserImage[],
+): Promise<boolean> {
+  if (!images.length) return true;
+  for (const image of images) {
+    const file = saved.find((file) =>
+      image.fileId ? file.fileId === image.fileId : file.url === image.url,
+    );
+    if (!file) return false;
+    try {
+      const bytes = await fs.readFile(file.path);
+      if (
+        !detectImageFile(bytes) ||
+        (file.sizeBytes !== undefined && bytes.length !== file.sizeBytes)
+      )
+        return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
 export async function saveChatGptGeneratedImages(params: {
   Network: ChromeClient["Network"];
   Runtime?: ChromeClient["Runtime"];

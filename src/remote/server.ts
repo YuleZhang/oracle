@@ -15,6 +15,17 @@ import type { runBrowserMode } from "../browserMode.js";
 import { resolveBrowserExecutor } from "../browser/executor.js";
 import { resolveBrowserConfig, resolveBrowserNoFocus } from "../browser/config.js";
 import { RunSlots } from "./runSlots.js";
+import { ConversationTabs } from "./conversationTabs.js";
+import { browserPromptFingerprint } from "../browser/promptFingerprint.js";
+import { validateSavedGeneratedImages } from "../browser/chatgptImages.js";
+import { extractStableConversationIdFromUrl } from "../browser/conversationUrl.js";
+import {
+  readChatGptConversation,
+  closeChatGptConversation,
+  type ConversationRead,
+} from "../browser/readConversation.js";
+import { resolveAttachRunningConnection } from "../browser/attachRunning.js";
+export { RunSlots } from "./runSlots.js";
 import { isWsl } from "../browser/wslHost.js";
 import { isAuthorizedBearer } from "./bearerAuth.js";
 import { loadUserConfig } from "../config.js";
@@ -76,6 +87,13 @@ export interface RemoteServerOptions {
 
 interface RemoteServerDeps {
   runBrowser?: typeof runBrowserMode;
+  readConversation?: (
+    url: string,
+    preferredTargetId?: string,
+    options?: Parameters<typeof readChatGptConversation>[3],
+    trustedEndpoint?: Parameters<typeof readChatGptConversation>[1],
+  ) => Promise<ConversationRead>;
+  closeConversation?: typeof closeChatGptConversation;
   /** Test-only cap. Operators always use the fixed request-body constant. */
   maxRequestBodyBytes?: number;
 }
@@ -180,6 +198,40 @@ export async function createRemoteServer(
   let legacyBusy = false;
   const controllers = new Set<AbortController>();
   const artifactRegistry = new Map<string, RegisteredRemoteArtifact>();
+  const conversationTabs = new ConversationTabs();
+  const readConversation =
+    deps.readConversation ??
+    (async (
+      url: string,
+      preferredTargetId?: string,
+      readOptions?: Parameters<typeof readChatGptConversation>[3],
+      trustedEndpoint?: Parameters<typeof readChatGptConversation>[1],
+    ) => {
+      if (hostBrowserConfig.attachRunning) {
+        const endpoint = await resolveAttachRunningConnection(
+          hostBrowserConfig,
+          logger as BrowserLogger,
+        );
+        return readChatGptConversation(url, endpoint, preferredTargetId, readOptions);
+      }
+      if (trustedEndpoint?.port) {
+        return readChatGptConversation(url, trustedEndpoint, preferredTargetId, readOptions);
+      }
+      const endpoint = hostBrowserConfig.remoteChrome ?? {
+        host: "127.0.0.1",
+        port: await readDevToolsPort(
+          options.manualLoginProfileDir ?? path.join(os.homedir(), ".oracle", "browser-profile"),
+        ),
+      };
+      if (!endpoint.port)
+        throw new Error("The configured Chrome profile has no live debugging endpoint.");
+      return readChatGptConversation(
+        url,
+        { host: endpoint.host, port: endpoint.port },
+        preferredTargetId,
+        readOptions,
+      );
+    });
 
   if (!process.listenerCount("unhandledRejection")) {
     process.on("unhandledRejection", (reason) => {
@@ -311,7 +363,23 @@ export async function createRemoteServer(
       payload = JSON.parse(
         await readRequestBody(req, controller.signal, maxRequestBodyBytes),
       ) as RemoteRunPayload;
-      if (!payload || typeof payload.prompt !== "string") throw new Error("Missing prompt");
+      if (
+        !payload ||
+        (payload.operation !== undefined && !["read", "send", "close"].includes(payload.operation))
+      )
+        throw new Error("Invalid operation");
+      if (payload.operation === "read" || payload.operation === "close") {
+        if (
+          payload.prompt?.trim() ||
+          payload.attachments?.length ||
+          payload.fallbackSubmission ||
+          payload.options?.followUpPrompts?.length ||
+          (payload.operation === "close" && payload.options?.imageOutputRequested)
+        )
+          throw new Error("Read/close requests cannot submit prompts or attachments");
+        payload.prompt = "";
+      } else if (typeof payload.prompt !== "string" || !payload.prompt.trim())
+        throw new Error("Missing prompt");
       payload.options ??= {};
       payload.browserConfig = pickClientBrowserConfig(payload.browserConfig);
       payload.browserConfig.url ??= CHATGPT_URL;
@@ -382,6 +450,7 @@ export async function createRemoteServer(
 
     const runId = randomUUID();
     let runDir = "";
+    let conversationLease: ReturnType<ConversationTabs["acquire"]> | undefined;
 
     let fallbackSubmission:
       | {
@@ -392,6 +461,156 @@ export async function createRemoteServer(
       | undefined;
     try {
       signal?.throwIfAborted();
+      const requestedUrl = normalizeChatgptUrl(
+        payload.browserConfig?.chatgptUrl ?? payload.browserConfig?.url,
+        CHATGPT_URL,
+      );
+      if (
+        !payload.browserConfig?.resumeConversationUrl &&
+        requestedUrl &&
+        extractStableConversationIdFromUrl(requestedUrl)
+      ) {
+        payload.browserConfig!.resumeConversationUrl = requestedUrl;
+      }
+      const retainConversation = resolveBrowserProvider(model) !== "gemini";
+      const clientRequestedKeepBrowser = payload.browserConfig?.keepBrowser === true;
+      const conversationUrl = retainConversation
+        ? payload.browserConfig?.resumeConversationUrl
+        : undefined;
+      if ((payload.operation === "read" || payload.operation === "close") && !conversationUrl)
+        throw new Error("Reading requires a ChatGPT conversation URL.");
+      conversationLease = retainConversation
+        ? conversationTabs.acquire(conversationUrl, payload.operation)
+        : undefined;
+      let liveTarget = conversationLease?.target;
+      let previousImageSignature: string | undefined;
+      if (conversationUrl) {
+        if (payload.operation === "close" && !liveTarget?.ownedRecoveryTarget)
+          throw new Error(
+            "This service has no ownership record for the conversation tab; borrowed or unknown tabs are preserved.",
+          );
+        const observed = await readConversation(
+          conversationUrl,
+          liveTarget?.chromeTargetId,
+          {
+            recover: payload.operation !== "close",
+            noFocus: hostBrowserConfig.noFocus,
+            imageOutputPath:
+              payload.operation === "read" && payload.options.imageOutputRequested
+                ? path.join(resolveSessionArtifactsDir(`conversation-${runId}`), "generated.png")
+                : undefined,
+            onCreated: (owned) =>
+              conversationLease!.remember({
+                chromeTargetId: owned.targetId,
+                chromeHost: owned.host,
+                chromePort: owned.port,
+                chromeBrowserWSEndpoint: owned.browserWSEndpoint,
+                tabUrl: conversationUrl,
+                ownedRecoveryTarget: owned,
+              }),
+          },
+          liveTarget?.chromePort
+            ? {
+                host: liveTarget.chromeHost ?? "127.0.0.1",
+                port: liveTarget.chromePort,
+                browserWSEndpoint: liveTarget.chromeBrowserWSEndpoint,
+              }
+            : undefined,
+        );
+        const runtime = {
+          chromeTargetId: observed.targetId,
+          chromeHost: observed.host,
+          chromePort: observed.port,
+          chromeBrowserWSEndpoint: observed.browserWSEndpoint,
+          tabUrl: observed.url,
+          conversationId: observed.conversationId,
+          ownedRecoveryTarget:
+            observed.ownedTarget ??
+            (liveTarget?.chromeTargetId === observed.targetId
+              ? liveTarget?.ownedRecoveryTarget
+              : undefined),
+        };
+        if (payload.operation === "close") {
+          await (deps.closeConversation ?? closeChatGptConversation)(
+            conversationUrl,
+            liveTarget!.ownedRecoveryTarget!,
+            observed,
+            liveTarget?.savedImages,
+            hostBrowserConfig.noFocus,
+          );
+          conversationLease!.forget();
+          sendEvent({
+            type: "result",
+            result: {
+              answerText: "Conversation tab closed.",
+              answerMarkdown: "Conversation tab closed.",
+              tookMs: Date.now() - runStartedAt,
+              answerTokens: 0,
+              answerChars: 24,
+              tabUrl: observed.url,
+              conversationClosed: true,
+            },
+          });
+          return;
+        }
+        if (payload.operation === "read") {
+          const artifacts = await registerRemoteArtifacts({
+            runId,
+            result: {
+              answerText: observed.lastAssistantText,
+              answerMarkdown: observed.lastAssistantText,
+              tookMs: 0,
+              answerTokens: 0,
+              answerChars: 0,
+              savedImages: observed.savedImages,
+            },
+            artifactRegistry,
+            logger,
+          });
+          for (const artifact of artifacts.descriptors)
+            sendEvent({ type: "artifact-ready", runId, artifact });
+          conversationLease!.remember(
+            runtime,
+            observed.completionVerified,
+            observed.lastAssistantText,
+            observed.savedImages,
+            observed.imageSignature,
+          );
+          sendEvent({
+            type: "result",
+            result: sanitizeResult(
+              {
+                answerText: observed.lastAssistantText,
+                answerMarkdown: observed.lastAssistantMarkdown ?? observed.lastAssistantText,
+                tookMs: Date.now() - runStartedAt,
+                answerTokens: 0,
+                answerChars: observed.lastAssistantText.length,
+                tabUrl: observed.url,
+                conversationId: observed.conversationId,
+                conversation: observed,
+              },
+              artifacts.warnings,
+            ),
+          });
+          return;
+        }
+        if (!observed.completionVerified)
+          throw new Error(
+            "Previous response is not confirmed complete; read the conversation before replying.",
+          );
+        previousImageSignature = liveTarget?.imageSignature;
+        if (observed.images?.length && previousImageSignature === undefined) {
+          throw new Error(
+            "The previous image response has no retained capture baseline; read the conversation before replying.",
+          );
+        }
+        liveTarget = {
+          ...runtime,
+          answerText: liveTarget?.answerText ?? observed.lastAssistantText,
+          imageSignature: liveTarget?.imageSignature,
+        };
+        conversationLease!.remember(runtime);
+      }
       logger(
         `[serve] Accepted run ${runId} from ${formatSocket(req)} (prompt ${payload.prompt.length} chars)`,
       );
@@ -452,10 +671,6 @@ export async function createRemoteServer(
       }) as BrowserLogger;
       automationLogger.verbose = Boolean(payload.options.verbose);
 
-      // Preserve an explicit request to leave the completed conversation tab
-      // open before the service forces `keepBrowser` for process lifetime.
-      const clientRequestedKeepBrowser = payload.browserConfig?.keepBrowser === true;
-
       // A client may describe the conversation it wants; it may not describe this
       // machine. Rebuilding the config from an allowlist rather than deleting
       // known-bad keys makes that the default: a field added to
@@ -515,14 +730,45 @@ export async function createRemoteServer(
         model,
         attachments,
         fallbackSubmission,
-        config: payload.browserConfig,
+        config: {
+          ...payload.browserConfig,
+          ...(retainConversation
+            ? { keepBrowser: true, archiveConversations: "never" as const }
+            : {}),
+          ...(liveTarget
+            ? {
+                attachRunning: false,
+                browserTabRef: liveTarget.chromeTargetId,
+                remoteChrome: {
+                  host: liveTarget.chromeHost ?? "127.0.0.1",
+                  port: liveTarget.chromePort!,
+                },
+                remoteChromeBrowserWSEndpoint: liveTarget.chromeBrowserWSEndpoint,
+              }
+            : {}),
+        },
+        reuseConversationTab: liveTarget
+          ? {
+              previousAnswerText: liveTarget.answerText,
+              previousImageSignature,
+              ownedTarget: liveTarget.ownedRecoveryTarget,
+            }
+          : undefined,
+        runtimeHintCb: conversationLease
+          ? (hint) => {
+              try {
+                conversationLease!.remember(hint);
+              } catch (error) {
+                controller.abort(error);
+                throw error;
+              }
+            }
+          : undefined,
         signal,
-        // `keepBrowser` above preserves the authenticated shared Chrome
-        // process. This separate service policy closes only a successfully
-        // captured tab owned by this run, preventing one renderer leak per
-        // request while incomplete/reattachable tabs remain untouched.
-        closeOwnedTabOnComplete: Boolean(manualLoginDefault && !clientRequestedKeepBrowser),
-        closeOwnedTabOnCancel: !clientRequestedKeepBrowser,
+        // Keep the conversation page available for later reads and replies.
+        closeOwnedTabOnComplete:
+          !retainConversation && Boolean(manualLoginDefault && !clientRequestedKeepBrowser),
+        closeOwnedTabOnCancel: !retainConversation && !clientRequestedKeepBrowser,
         log: automationLogger,
         heartbeatIntervalMs: payload.options.heartbeatIntervalMs,
         verbose: payload.options.verbose,
@@ -532,6 +778,52 @@ export async function createRemoteServer(
       });
 
       signal?.throwIfAborted();
+      if (conversationUrl && hostImageOutputPath) {
+        const observed = await readConversation(
+          conversationUrl,
+          result.chromeTargetId,
+          { recover: false, noFocus: hostBrowserConfig.noFocus },
+          {
+            host: result.chromeHost,
+            port: result.chromePort,
+            browserWSEndpoint: result.chromeBrowserWSEndpoint,
+          },
+        );
+        const samePrompt =
+          typeof result.submittedPromptHash === "string" &&
+          typeof observed.lastUserMessageId === "string" &&
+          observed.lastUserMessageId.trim() &&
+          [observed.lastUserTextRaw ?? observed.lastUserText, observed.lastUserContentText].some(
+            (text) =>
+              typeof text === "string" &&
+              browserPromptFingerprint(text, observed.lastUserMessageId!) ===
+                result.submittedPromptHash,
+          );
+        if (
+          !result.chromeTargetId ||
+          observed.targetId !== result.chromeTargetId ||
+          !samePrompt ||
+          !observed.assistantFollowsLatestUser ||
+          !observed.completionVerified ||
+          !observed.imageSignature ||
+          !observed.images?.length ||
+          result.savedImages?.length !== observed.images.length ||
+          !(await validateSavedGeneratedImages(observed.images, result.savedImages))
+        ) {
+          throw new Error(
+            "Image reply is not verified complete and fully saved for the submitted turn; the tab was preserved. Read the conversation before retrying.",
+          );
+        }
+        result.lastAssistantText = observed.lastAssistantText;
+        result.lastAssistantImageSignature = observed.imageSignature;
+      }
+      conversationLease?.remember(
+        result,
+        true,
+        result.lastAssistantText ?? result.answerText,
+        result.savedImages,
+        result.lastAssistantImageSignature,
+      );
       const artifactRegistration = await registerRemoteArtifacts({
         runId,
         result,
@@ -577,6 +869,7 @@ export async function createRemoteServer(
         `[serve] Run ${runId} ${cancelled ? "cancelled" : "failed"} after ${Date.now() - runStartedAt}ms: ${message}`,
       );
     } finally {
+      conversationLease?.release();
       detachController();
       legacyBusy = false;
       release();
@@ -1162,6 +1455,17 @@ function sanitizeResult(
     return sanitized;
   };
   return {
+    conversation: result.conversation
+      ? {
+          ...result.conversation,
+          host: undefined,
+          port: undefined,
+          browserWSEndpoint: undefined,
+          ownedTarget: undefined,
+          savedImages: undefined,
+        }
+      : undefined,
+    conversationClosed: result.conversationClosed,
     answerText: sanitizeAnswer(result.answerText) ?? "",
     answerMarkdown: sanitizeAnswer(result.answerMarkdown) ?? "",
     answerHtml: sanitizeAnswer(result.answerHtml),

@@ -2655,41 +2655,54 @@ describe("waitForAssistantResponse", () => {
     }
   });
 
-  test.each(["Generated image.", "Generated 3 images."])(
-    "still accepts an image-only extractor result %j without an action bar",
-    async (text) => {
-      vi.useFakeTimers();
-      try {
-        const imageOnly = {
-          text,
-          html: '<img src="https://chatgpt.com/backend-api/estuary/content?id=file_abc">',
-          messageId: "mid",
-          turnId: "tid",
-        };
-        const evaluate = vi
-          .fn()
-          .mockImplementation(async (params: { expression?: string; awaitPromise?: boolean }) => {
-            if (params.awaitPromise) {
-              return { result: { type: "object", value: imageOnly } };
-            }
-            const expression = String(params.expression ?? "");
-            if (expression === snapshotProbe) {
-              return { result: { value: imageOnly } };
-            }
-            return { result: { value: false } };
-          });
-        const promise = waitForAssistantResponse(
-          { evaluate } as unknown as ChromeClient["Runtime"],
-          5_000,
-          logger,
-        );
-        await vi.advanceTimersByTimeAsync(2_000);
-        await expect(promise).resolves.toMatchObject({ text });
-      } finally {
-        vi.useRealTimers();
-      }
-    },
-  );
+  test.each([
+    ["Generated image.", true],
+    ["Generated 3 images.", true],
+    ["Generated image.", false],
+    ["Generated 3 images.", false],
+  ])("requires completed image evidence for %j (ready: %s)", async (text, ready) => {
+    vi.useFakeTimers();
+    try {
+      const imageOnly = {
+        text,
+        html: '<img src="https://chatgpt.com/backend-api/estuary/content?id=file_abc">',
+        messageId: "mid",
+        turnId: "tid",
+        turnIndex: 1,
+      };
+      const evaluate = vi
+        .fn()
+        .mockImplementation(async (params: { expression?: string; awaitPromise?: boolean }) => {
+          if (params.awaitPromise || params.expression === snapshotProbe) {
+            return { result: { type: "object", value: imageOnly } };
+          }
+          if (params.expression?.includes("const exportReady")) {
+            return { result: { value: ready ? '[["file_abc",64,64]]' : null } };
+          }
+          return { result: { value: false } };
+        });
+      let outcome = "pending";
+      const promise = waitForAssistantResponse(
+        { evaluate } as unknown as ChromeClient["Runtime"],
+        5_000,
+        logger,
+      ).then(
+        (answer) => {
+          outcome = answer.text;
+        },
+        () => {
+          outcome = "rejected";
+        },
+      );
+      await vi.advanceTimersByTimeAsync(500);
+      expect(outcome).toBe("pending");
+      await vi.advanceTimersByTimeAsync(6_000);
+      await promise;
+      expect(outcome).toBe(ready ? text : "rejected");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("composer attachment menu safety", () => {

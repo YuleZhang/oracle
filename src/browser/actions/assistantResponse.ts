@@ -32,6 +32,7 @@ import {
 import { buildClickDispatcher } from "./domEvents.js";
 import { buildReadCompletionAnnouncementExpression } from "./completionAnnouncement.js";
 import { BrowserAutomationError } from "../../oracle/errors.js";
+import { extractStableConversationIdFromUrl } from "../conversationUrl.js";
 import { throwChatGptUiWarningIfPresent } from "../uiWarnings.js";
 
 const ASSISTANT_POLL_TIMEOUT_ERROR = "assistant-response-watchdog-timeout";
@@ -272,10 +273,6 @@ export async function waitForAssistantResponse(
       winner.kind === "evaluation" && winner.value
         ? parseAssistantEvaluationResult(winner.value)
         : null;
-    if (parsed && isGeneratedImageAssistantAnswer(parsed)) {
-      logger("Captured assistant generated image response");
-      return parsed;
-    }
     // Keep one terminal gate across the observer, a shorter final reply and wake-up.
     // Starting a second poll would lose the stability samples already collected.
     if (parsed || (currentBrowserAbortSignal() && timeLeft() === 0)) {
@@ -438,6 +435,90 @@ async function terminateRuntimeExecution(Runtime: ChromeClient["Runtime"]): Prom
   }
 }
 
+export async function assertRetainedConversationUrl(
+  Runtime: ChromeClient["Runtime"],
+  expectedUrl: string,
+): Promise<string> {
+  const expectedId = extractStableConversationIdFromUrl(expectedUrl);
+  const { result } = await Runtime.evaluate({ expression: "location.href", returnByValue: true });
+  let actual: URL | undefined;
+  try {
+    actual = new URL(String(result?.value));
+  } catch {
+    /* refuse below */
+  }
+  if (
+    !expectedId ||
+    actual?.protocol !== "https:" ||
+    !["chatgpt.com", "chat.openai.com"].includes(actual.hostname) ||
+    extractStableConversationIdFromUrl(actual.pathname) !== expectedId
+  ) {
+    throw new Error(
+      "Retained tab is no longer on the expected conversation; refusing to navigate or send.",
+    );
+  }
+  return expectedId;
+}
+
+/** A previous capture can be partial even when its run returned successfully. */
+export async function assertRetainedConversationReady(
+  Runtime: ChromeClient["Runtime"],
+  expectedUrl: string,
+  previousAnswerText: string,
+  previousImageSignature?: string,
+): Promise<void> {
+  const expectedId = await assertRetainedConversationUrl(Runtime, expectedUrl);
+  const snapshot = await readAssistantSnapshot(Runtime, undefined, expectedId);
+  // Snapshots include code language labels; captured answers pass through the same cleanup.
+  const normalize = (text: string) =>
+    cleanAssistantText(text)
+      .replace(/[ \t]+$/gm, "")
+      .trim();
+  const matches = (text?: string) =>
+    Boolean(previousAnswerText.trim() && text && normalize(text) === normalize(previousAnswerText));
+  const lastTurnIndex = async () => {
+    const { result } = await Runtime.evaluate({
+      expression: `(${buildConversationTurnListExpression()}).length - 1`,
+      returnByValue: true,
+    });
+    return result?.value;
+  };
+  const thinking = await readThinkingActivity(Runtime);
+  if (
+    !matches(snapshot?.text) ||
+    typeof snapshot?.turnIndex !== "number" ||
+    snapshot.turnIndex !== (await lastTurnIndex()) ||
+    !thinking.known ||
+    thinking.strong ||
+    (await isStopButtonVisible(Runtime))
+  ) {
+    throw new Error(
+      "Previous response changed, is generating, or cannot be verified; inspect and recapture it before following up.",
+    );
+  }
+  const completed = await pollAssistantCompletion(
+    Runtime,
+    Math.max(
+      5_000,
+      TERMINAL_GATE_CONFIG.minStableMs + TERMINAL_GATE_CONFIG.barConfirmCycles * 1_000 + 1_000,
+    ),
+    snapshot.turnIndex,
+    expectedId,
+  );
+  await assertRetainedConversationUrl(Runtime, expectedUrl);
+  if (
+    !completed ||
+    !matches(completed.text) ||
+    snapshot.turnIndex !== (await lastTurnIndex()) ||
+    (previousImageSignature !== undefined &&
+      previousImageSignature !== (await readCompletedImageSignature(Runtime, snapshot.turnIndex)))
+  ) {
+    throw new Error(
+      "Previous response is not confirmed complete and unchanged; refusing to send a follow-up.",
+    );
+  }
+}
+
 async function pollAssistantCompletion(
   Runtime: ChromeClient["Runtime"],
   timeoutMs: number,
@@ -459,10 +540,6 @@ async function pollAssistantCompletion(
     const snapshot = await readAssistantSnapshot(Runtime, minTurnIndex, expectedConversationId);
     const normalized = normalizeAssistantSnapshot(snapshot);
     if (normalized) {
-      // Generated-image answers stream no text and mount no action bar; accept immediately.
-      if (isGeneratedImageAssistantAnswer(normalized)) {
-        return normalized;
-      }
       const turnIndex = typeof snapshot?.turnIndex === "number" ? snapshot.turnIndex : null;
       const turnKey =
         typeof minTurnIndex === "number" && turnIndex !== null && turnIndex >= minTurnIndex
@@ -487,14 +564,21 @@ async function pollAssistantCompletion(
         ),
         readThinkingActivity(Runtime),
       ]);
+      const imageAnswer = isGeneratedImageAssistantAnswer(normalized);
+      const imageSignature =
+        imageAnswer && turnIndex !== null
+          ? await readCompletedImageSignature(Runtime, turnIndex)
+          : null;
       const decision = classifyTurnTerminal(
         gate,
         {
           now: Date.now(),
           len: normalized.text.length,
-          contentKey: `${normalized.meta.messageId ?? normalized.meta.turnId ?? ""}::${normalized.text}`,
+          // Fingerprint = turn/message identity + the full text, so a same-length rewrite, a
+          // shorter final answer replacing a longer preamble, or a new turn all count as change.
+          contentKey: `${normalized.meta.messageId ?? normalized.meta.turnId ?? ""}::${normalized.text}::${imageSignature ?? ""}`,
           stopVisible,
-          barVisible,
+          barVisible: imageAnswer ? Boolean(imageSignature) : barVisible,
           strongThinkingActive: thinkingActivity.strong,
           thinkingKnown: thinkingActivity.known,
         },
@@ -749,6 +833,37 @@ export function throwIfAssistantUiError(snapshot: AssistantSnapshot | null): voi
       source: "assistant-turn",
     },
   });
+}
+
+/** A loaded preview alone is not terminal evidence; require the current turn's export action. */
+export async function readCompletedImageSignature(
+  Runtime: ChromeClient["Runtime"],
+  turnIndex: number,
+): Promise<string | null> {
+  const { result } = await Runtime.evaluate({
+    expression: `(() => {
+      const turns = ${buildConversationTurnListExpression()};
+      if (turns.length - 1 !== ${turnIndex}) return null;
+      const turn = turns[${turnIndex}];
+      if (!turn || turn.querySelector('[aria-busy="true"], [role="progressbar"]')) return null;
+      const images = Array.from(turn.querySelectorAll('img')).filter(img => {
+        try {
+          const url = new URL(img.src);
+          return url.protocol === 'https:' && !url.port && ['chatgpt.com', 'chat.openai.com'].includes(url.hostname) &&
+            url.pathname === '/backend-api/estuary/content' && (url.searchParams.get('id') || '').startsWith('file_');
+        } catch { return false; }
+      });
+      if (!images.length || images.some(img => !img.complete || !img.naturalWidth || !img.naturalHeight)) return null;
+      const exportReady = Array.from(turn.querySelectorAll('button, [role="button"]')).some(button => {
+        const label = [button.getAttribute('aria-label'), button.getAttribute('title'), button.textContent].filter(Boolean).join(' ');
+        return !button.disabled && button.getAttribute('aria-disabled') !== 'true' &&
+          /download|save image|下载|保存图片|ダウンロード|다운로드/i.test(label) && button.getClientRects().length > 0;
+      });
+      return exportReady ? JSON.stringify(images.map(img => [new URL(img.src).searchParams.get('id'), img.naturalWidth, img.naturalHeight])) : null;
+    })()`,
+    returnByValue: true,
+  });
+  return typeof result?.value === "string" ? result.value : null;
 }
 
 export function isGeneratedImageAssistantAnswer(
